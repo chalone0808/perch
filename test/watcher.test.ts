@@ -826,3 +826,89 @@ test('an update request is refused outside a git checkout', async () => {
   expect(result?.body).toMatchObject({ ok: false })
   expect(String(result?.body.error)).toContain('not a git checkout')
 })
+
+const menuScreen = (version: number, selected = '❯ one') => ({
+  cols: 80,
+  rows: 24,
+  cursor: { row: 1, col: 2 },
+  version,
+  appCursor: false,
+  lines: [{ text: 'Rewind', highlight: false }, { text: selected, highlight: true }],
+})
+
+test('terminal open returns the launcher screen and holds prompts until close', async () => {
+  const { w, sent } = typing()
+  w.terminalOpenDelay = 0
+  w.screen = async () => menuScreen(1)
+  w.receive(msg('terminal', { action: 'open' }, 's1', 'open-1'))
+  await Bun.sleep(20)
+  const screen = out(w).find((m) => m.type === 'terminal_screen')
+  expect(screen?.body).toMatchObject({ ref: 'open-1', action: 'open', version: 1, lines: menuScreen(1).lines })
+  expect(w.terminalActive.has('s1')).toBe(true)
+
+  w.receive(msg('prompt', { text: 'should wait' }))
+  await Bun.sleep(20)
+  expect(sent).toEqual([])
+
+  w.receive(msg('terminal', { action: 'close', menu: true }))
+  await Bun.sleep(50)
+  expect(sent[0]).toBe('\x1b')
+  expect(sent.some((k) => k.includes('should wait'))).toBe(true)
+  expect(w.terminalActive.has('s1')).toBe(false)
+})
+
+test('terminal keys types arrows (application cursor aware) and returns the new screen', async () => {
+  const { w, sent } = typing()
+  w.terminalOpenDelay = 0
+  let version = 1
+  w.screen = async () => ({ ...menuScreen(version++), appCursor: true })
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  sent.length = 0
+  w.receive(msg('keys', { keys: ['down', 'enter'] }))
+  await Bun.sleep(200)
+  expect(sent).toEqual(['\x1bOB', '\r'])
+  const reply = out(w).filter((m) => m.type === 'terminal_screen').pop()
+  expect(reply?.body).toMatchObject({ action: 'keys' })
+  expect(reply?.body.version).toBeGreaterThan(2)
+})
+
+test('stale keys are ignored and close without a menu does not send escape', async () => {
+  const { w, sent } = typing()
+  w.terminalOpenDelay = 0
+  w.screen = async () => menuScreen(1)
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  sent.length = 0
+  const stale = { ...msg('keys', { keys: ['enter'] }), ts: new Date(Date.now() - 20_000).toISOString() }
+  w.receive(stale)
+  await Bun.sleep(30)
+  expect(sent).toEqual([])
+
+  w.receive(msg('terminal', { action: 'close', menu: false }))
+  await Bun.sleep(20)
+  expect(sent).toEqual([])
+  expect(w.terminalActive.has('s1')).toBe(false)
+})
+
+test('terminal open without a launcher socket reports an error', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: null })
+  w.receive(msg('presence', { away: true }, null as any))
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  const reply = out(w).find((m) => m.type === 'terminal_screen')
+  expect(String(reply?.body.error)).toContain('perch claude')
+  expect(w.terminalActive.has('s1')).toBe(false)
+})
+
+test('going home releases the terminal hold', async () => {
+  const { w } = typing()
+  w.terminalOpenDelay = 0
+  w.screen = async () => menuScreen(1)
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  expect(w.terminalActive.has('s1')).toBe(true)
+  w.receive(msg('presence', { away: false }, null as any))
+  expect(w.terminalActive.has('s1')).toBe(false)
+})

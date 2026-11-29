@@ -15,6 +15,7 @@ import { hostname } from 'node:os'
 import { HOME, SOCK, resetCursor } from './watcher'
 import { Keys, fingerprint } from './e2e'
 import { relayFetch } from './net'
+import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
 const [cmd, ...args] = process.argv.slice(2)
@@ -55,19 +56,38 @@ switch (cmd) {
       },
     }, null, 2))
     // Run claude in a pseudo-terminal we own (like tmux does), so the phone can press Esc or type /compact.
+    // The same output feeds a small screen model: `GET /screen` on the private socket lets the
+    // phone see terminal menus (for example /rewind's checkpoints) that exist only on screen.
     mkdirSync(`${HOME}/keys`, { recursive: true, mode: 0o700 })
     const keysSock = `${HOME}/keys/${process.pid}.sock`
     const { stdin, stdout } = process
+    const view = new TerminalScreen(stdout.columns ?? 80, stdout.rows ?? 24)
     const proc = Bun.spawn(['claude', '--settings', settings, ...args], {
       env: { ...process.env, PERCH_KEYS: keysSock },
-      terminal: { cols: stdout.columns ?? 80, rows: stdout.rows ?? 24, data: (_t, d) => stdout.write(d) },
+      terminal: {
+        cols: stdout.columns ?? 80,
+        rows: stdout.rows ?? 24,
+        data: (_t, d) => { view.writeBytes(d); stdout.write(d) },
+      },
     })
     const term = proc.terminal!
-    const keys = Bun.serve({ unix: keysSock, fetch: async (req) => (term.write(await req.text()), new Response('ok')) })
+    const keys = Bun.serve({
+      unix: keysSock,
+      fetch: async (req) => {
+        if (req.method === 'GET' && new URL(req.url).pathname === '/screen') {
+          return Response.json(view.snapshot())
+        }
+        term.write(await req.text())
+        return new Response('ok')
+      },
+    })
     chmodSync(keysSock, 0o600) // only this user can type into the session
     if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
     stdin.on('data', (d) => term.write(d))
-    stdout.on('resize', () => term.resize(stdout.columns, stdout.rows))
+    stdout.on('resize', () => {
+      term.resize(stdout.columns, stdout.rows)
+      view.resize(stdout.columns, stdout.rows)
+    })
     const code = await proc.exited
     if (stdin.isTTY) stdin.setRawMode(false)
     keys.stop(true)

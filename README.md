@@ -66,7 +66,10 @@ perch claude [your usual claude flags]
 
 `perch claude` writes `~/.perch/hooks.json` and launches Claude with it; it
 does not modify your global Claude settings. The phone can then follow the
-session and answer permission prompts.
+session and answer permission prompts. Interactive terminal menus such as
+`/rewind` can be driven from the phone's terminal sheet: the launcher serves a
+read-only view of that terminal on its private key socket and accepts only the
+named navigation keys the sheet sends.
 
 ### Client commands
 
@@ -116,6 +119,8 @@ app.
 - Revoke a lost computer from the phone, or from the relay with `revoke`.
 - The relay never sees message bodies; it stores sealed envelopes and routing
   metadata only.
+- The terminal screen view and key endpoint live on the same 0600 per-session
+  socket as `perch claude`'s keystrokes; only your user can read or use them.
 
 ## Tests
 

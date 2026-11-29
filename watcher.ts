@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Keys, E2E_VERSION, fingerprint, isPub, directRequestProof, directResponseProof, sameProof, type Version } from './e2e'
 import { relayFetch } from './net'
+import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
@@ -51,6 +52,18 @@ const COMMAND_RE = /^\/[\w:.-]+( [^\n\r]*)?$/ // one line, starts with /
 // Phone text is pasted (bracketed paste, so newlines don't submit early). Strip control chars so it
 // can't end the paste and press keys; keep newline and tab.
 const paste = (text: string) => `\x1b[200~${text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')}\x1b[201~`
+
+// Named keys for the phone's terminal sheet. This is the whole vocabulary: no arbitrary phone
+// text can press keys; only these navigation bytes are ever typed for a menu.
+const TERMINAL_KEYS: Record<string, string> = {
+  up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
+  enter: '\r', escape: '\x1b', tab: '\t',
+  pageup: '\x1b[5~', pagedown: '\x1b[6~', home: '\x1b[H', end: '\x1b[F',
+}
+const terminalKey = (name: string, appCursor: boolean): string | undefined => {
+  if (!appCursor) return TERMINAL_KEYS[name]
+  return ({ up: '\x1bOA', down: '\x1bOB', right: '\x1bOC', left: '\x1bOD' } as Record<string, string>)[name] ?? TERMINAL_KEYS[name]
+}
 
 // Assistant text blocks appended to a transcript since `offset` (main thread only; subagents have
 // their own files). Each block is its own JSONL line. Only whole lines are read, so a line still
@@ -351,6 +364,23 @@ export class Watcher {
   typed: { text: string; at: number }[] = []
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
+  // The phone's terminal-menu bridge. `perch claude` serves its visible screen on the same
+  // private socket; tests stub this with a canned snapshot.
+  screen = async (sock: string): Promise<ScreenSnapshot | null> => {
+    try {
+      const res = await fetch('http://perch/screen', { unix: sock, signal: AbortSignal.timeout(1500) })
+      if (!res.ok) return null
+      const body = (await res.json()) as ScreenSnapshot
+      return body && Array.isArray(body.lines) ? body : null
+    } catch {
+      return null
+    }
+  }
+  terminalOpenDelay = 500 // let the command render its menu before the first snapshot
+  terminalTtl = 5 * 60_000 // a crashed app must not hold prompts forever
+  // A session with a menu sheet open holds queued prompts until close (or the TTL).
+  terminalActive = new Set<string>()
+  terminalTimers = new Map<string, ReturnType<typeof setTimeout>>()
   // transcript read position per session, and recent texts already sent (the final reply comes
   // from the Stop hook before it's in the transcript; it must not be sent again when it lands)
   // ponytail: in memory; after a watcher restart, reading resumes from the end of the transcript
@@ -512,6 +542,7 @@ export class Watcher {
     this.active.delete(session_id)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
+    this.releaseTerminal(session_id)
     this.db.run('update sessions set keys = null where id = ?', [session_id])
     const endedAt = Date.now()
     for (const p of this.db.query(
@@ -574,6 +605,7 @@ export class Watcher {
     this.active.delete(session_id)
     this.blocked.delete(session_id) // turn over: no dialog can be open
     this.modal.delete(session_id)
+    this.releaseTerminal(session_id)
     return this.flush(session_id)
   }
 
@@ -780,12 +812,24 @@ export class Watcher {
         this.set('away', this.away ? '1' : '0')
         this.emit('presence', null, { away: this.away }) // phone mirrors the laptop's actual state
         // Back at the keyboard: let the terminal own any request the phone hasn't answered, instead
-        // of leaving the CLI blocked on a hook until the (long) phone timeout.
-        if (!this.away) this.releasePermissions()
+        // of leaving the CLI blocked on a hook until the (long) phone timeout. The phone's terminal
+        // sheet also gives the session back; the person at the keyboard can finish or dismiss it.
+        if (!this.away) {
+          this.releasePermissions()
+          for (const session of [...this.terminalActive]) this.releaseTerminal(session)
+        }
         for (const r of this.db.query(`select distinct session_id s from inbox where state = 'queued'`).all() as { s: string }[]) {
           void this.flush(r.s)
         }
         return
+      case 'terminal': {
+        if (!m.session_id) return
+        return void this.terminal(m.session_id, m)
+      }
+      case 'keys': {
+        if (!m.session_id) return
+        return void this.terminalKeys(m.session_id, m)
+      }
     }
   }
 
@@ -803,9 +847,100 @@ export class Watcher {
     }
   }
 
-  // Typing is only safe when nobody is at the keyboard (away) and no terminal dialog can be open.
-  canType(session: string) {
+  // Typing is only safe when nobody is at the keyboard (away), no terminal dialog can be open,
+  // and the phone is not holding the session open on a terminal menu.
+  canDrive(session: string) {
     return this.away && !this.modal.has(session) && !this.blocked.has(session) && ![...this.perms.values()].some((p) => p.session === session)
+  }
+
+  canType(session: string) {
+    return this.canDrive(session) && !this.terminalActive.has(session)
+  }
+
+  private sessionSocket(session: string) {
+    return (this.db.query('select keys from sessions where id = ?').get(session) as { keys: string | null } | null)?.keys ?? null
+  }
+
+  private holdTerminal(session: string) {
+    this.terminalActive.add(session)
+    const old = this.terminalTimers.get(session)
+    if (old) clearTimeout(old)
+    this.terminalTimers.set(session, setTimeout(() => this.releaseTerminal(session), this.terminalTtl))
+  }
+
+  private releaseTerminal(session: string) {
+    this.terminalActive.delete(session)
+    const timer = this.terminalTimers.get(session)
+    if (timer) clearTimeout(timer)
+    this.terminalTimers.delete(session)
+  }
+
+  private staleTerminal(m: Msg) {
+    const at = Date.parse(m.ts)
+    return Number.isFinite(at) && Date.now() - at > 10_000
+  }
+
+  private terminalError(session: string, m: Msg, action: string, error: string) {
+    this.emit('terminal_screen', session, { ref: m.id, action, error })
+  }
+
+  // Phone → laptop: open/refresh/close the terminal-menu bridge. The screen comes from the
+  // `perch claude` launcher; `open` holds queued prompts until `close` (or the TTL).
+  private async terminal(session: string, m: Msg) {
+    const action = String(m.body?.action ?? '')
+    if (!['open', 'refresh', 'close'].includes(action)) return
+    if (action !== 'close' && this.staleTerminal(m)) return
+    const sock = this.sessionSocket(session)
+    if (action === 'close') {
+      const menu = m.body?.menu === true
+      this.releaseTerminal(session)
+      if (menu && sock) await this.type(session, ['\x1b'])
+      void this.flush(session)
+      return
+    }
+    if (!sock) return this.terminalError(session, m, action, 'This session was not started with `perch claude`.')
+    if (!this.canDrive(session)) return this.terminalError(session, m, action, 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
+    if (action === 'open') {
+      this.holdTerminal(session)
+      await Bun.sleep(this.terminalOpenDelay) // let the command render its menu
+    }
+    const snap = await this.screen(sock)
+    if (!snap) return this.terminalError(session, m, action, 'Could not read the laptop terminal screen.')
+    this.emit('terminal_screen', session, { ref: m.id, action, ...snap })
+  }
+
+  // Phone → laptop: named keys only. The screen is re-read after the keys so the sheet can show
+  // the new selection; a stale request is ignored so a late relay retry cannot move a menu.
+  private async terminalKeys(session: string, m: Msg) {
+    if (this.staleTerminal(m)) return
+    const sock = this.sessionSocket(session)
+    if (!sock) return this.terminalError(session, m, 'keys', 'This session was not started with `perch claude`.')
+    if (!this.terminalActive.has(session)) return this.terminalError(session, m, 'keys', 'Open the terminal menu first.')
+    if (!this.canDrive(session)) return this.terminalError(session, m, 'keys', 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
+    const names = Array.isArray(m.body?.keys)
+      ? m.body.keys.filter((k: unknown): k is string => typeof k === 'string').slice(0, 20)
+      : []
+    if (!names.length) return this.terminalError(session, m, 'keys', 'No keys were sent.')
+    const before = await this.screen(sock)
+    const appCursor = before?.appCursor === true
+    for (const name of names) {
+      const bytes = terminalKey(name, appCursor)
+      if (!bytes) continue
+      if (!(await this.type(session, [bytes]))) return this.terminalError(session, m, 'keys', 'The laptop terminal is gone.')
+    }
+    let snap = before
+    if (before) {
+      let after = await this.screen(sock)
+      for (let i = 0; i < 8 && after && after.version === before.version; i++) {
+        await Bun.sleep(80)
+        after = await this.screen(sock)
+      }
+      snap = after ?? before
+    } else {
+      snap = await this.screen(sock)
+    }
+    if (!snap) return this.terminalError(session, m, 'keys', 'Could not read the laptop terminal screen.')
+    this.emit('terminal_screen', session, { ref: m.id, action: 'keys', ...snap })
   }
 
   // Deliver queued phone messages by typing them into the session, like the user would.
@@ -997,7 +1132,7 @@ export class Watcher {
 export type DirectAddr = { host: string; network: 'lan' | 'tailscale' }
 export type DirectInfo = { port: number; addrs: DirectAddr[] }
 
-const DIRECT_TYPES = new Set(['prompt', 'command', 'decision', 'interrupt', 'presence', 'update'])
+const DIRECT_TYPES = new Set(['prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys'])
 
 /// Private IPv4 addresses a phone can reach directly. Loopback, link-local and public addresses
 /// are never advertised.
