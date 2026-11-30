@@ -941,3 +941,16 @@ test('terminal close keeps the hold when the menu will not dismiss', async () =>
   expect(reply?.body).toMatchObject({ action: 'close', menu: true })
   expect(String(reply?.body.error)).toContain('still open')
 })
+
+test('a launcher without the menu flag is refused instead of guessing with Esc', async () => {
+  const { w, sent } = typing()
+  w.terminalOpenDelay = 0
+  // A pre-0.5.1 screen: the caret prompt is highlighted, but there is no SGR-only menu flag.
+  w.screen = async () => ({ ...menuScreen(1, '❯ prompt', false), menu: undefined }) as any
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  expect(w.terminalActive.has('s1')).toBe(false)
+  expect(sent).toEqual([])
+  const reply = out(w).find((m) => m.type === 'terminal_screen')
+  expect(String(reply?.body.error)).toContain('Restart `perch claude`')
+})

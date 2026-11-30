@@ -882,9 +882,15 @@ export class Watcher {
 
   private hasMenu(snap: ScreenSnapshot | null) {
     if (!snap) return false
-    if (typeof snap.menu === 'boolean') return snap.menu
-    // Older launchers report only the display highlight; use the best available signal.
-    return snap.lines.some((line) => line.selected === true || line.highlight === true)
+    // Only the SGR-only flag is trustworthy. A launcher older than 0.5.1 reports just the
+    // display highlight, which the ordinary `❯` input prompt also sets: treating that as a menu
+    // would press Esc into an empty prompt and reopen /rewind. Such screens are refused below.
+    return typeof snap.menu === 'boolean' ? snap.menu : false
+  }
+
+  // A screen without the boolean menu flag came from a launcher older than the client update.
+  private legacyScreen(snap: ScreenSnapshot | null) {
+    return snap != null && typeof snap.menu !== 'boolean'
   }
 
   private terminalError(session: string, m: Msg, action: string, error: string) {
@@ -940,6 +946,13 @@ export class Watcher {
     }
     const snap = await this.screen(sock)
     if (!snap) return this.terminalError(session, m, action, 'Could not read the laptop terminal screen.')
+    if (this.legacyScreen(snap)) {
+      // The launcher predates the verified-close protocol. Its PTY already has the command's
+      // menu, so the watcher must not press keys or hold the session on a guess: tell the user
+      // to restart the session instead.
+      this.releaseTerminal(session)
+      return this.terminalError(session, m, action, 'Restart `perch claude` in this session to update terminal menus.')
+    }
     this.emit('terminal_screen', session, { ref: m.id, action, ...snap })
   }
 
