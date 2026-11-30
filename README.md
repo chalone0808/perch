@@ -70,9 +70,10 @@ session and answer permission prompts. Interactive terminal menus such as
 `/rewind` can be driven from the phone's terminal sheet: the launcher serves a
 read-only view of that terminal on its private key socket and accepts only the
 named navigation keys the sheet sends. While the sheet holds a session, queued
-phone messages wait. Closing is verified against the screen: the watcher sends
-spaced Escs until no menu remains, and only then releases the hold and delivers
-queued messages.
+phone messages wait. Closing always releases the session: the watcher presses a
+single Esc only when its screen read shows a dialog (a menu hint like "Esc to
+cancel" at the bottom), then delivers queued messages. It never presses Esc
+twice, because Esc at an empty prompt reopens `/rewind`.
 
 ### Client commands
 

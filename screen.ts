@@ -14,8 +14,9 @@ export type ScreenSnapshot = {
   cursor: { row: number; col: number }
   version: number
   appCursor: boolean
-  /// A menu selection is present (an SGR-highlighted row). Unlike `lines[].highlight`, this is
-  /// not set by the ordinary `❯` input prompt.
+  /// A terminal dialog is open. Claude Code draws the same background tint behind the selected
+  /// menu row and behind user messages in the transcript, so a highlighted row is not enough;
+  /// this is detected from the dialog's key-hint footer at the bottom of the screen.
   menu: boolean
   lines: ScreenLine[]
 }
@@ -135,7 +136,6 @@ export class TerminalScreen {
   snapshot(): ScreenSnapshot {
     const grid = this.grid()
     const lines: ScreenLine[] = []
-    let menu = false
     for (let r = 0; r < this._rows; r++) {
       const cells = grid[r]
       let text = ''
@@ -146,16 +146,25 @@ export class TerminalScreen {
         text += cell.ch
         if (cell.highlight) selected = true
       }
-      // Claude Code's older menus mark the selected row with a caret rather than a background.
-      // `selected` is the SGR-only signal used for menu close/key decisions; `highlight` also
-      // covers the ordinary `❯` input prompt for display.
+      // `selected` is the SGR-only selection signal (used for reveal and the close hint);
+      // `highlight` also covers the ordinary `❯` input prompt for display.
       text = text.replace(/\s+$/, '')
       const caret = text.trimStart().startsWith('❯')
-      if (selected) menu = true
       lines.push({ text, highlight: selected || caret, selected })
     }
     let last = lines.length - 1
     while (last > 0 && !lines[last].text && !lines[last].highlight) last--
+    const visible = lines.slice(0, last + 1)
+    // A dialog replaces the composer with a key-hint footer ("↑/↓ to move  Enter to continue
+    // Esc to cancel"). The ordinary prompt footer says "? for shortcuts", so a cancel/close
+    // hint near the bottom is the reliable signal that a menu is still open.
+    const tail = visible.slice(-4).map((line) => line.text)
+    const menuFooter = /\besc\b.{0,60}\b(?:cancel|close|back|exit)\b/i
+    // Test the lines joined both ways: a narrow terminal can wrap a hint mid-word.
+    const menu = menuFooter.test(tail.join(' ')) || menuFooter.test(tail.join(''))
+    // Without an open dialog a tinted row is just a transcript user message; do not let it
+    // masquerade as a menu selection.
+    if (!menu) for (const line of visible) line.selected = false
     return {
       cols: this._cols,
       rows: this._rows,
@@ -163,7 +172,7 @@ export class TerminalScreen {
       version: this.version,
       appCursor: this.appCursor,
       menu,
-      lines: lines.slice(0, last + 1),
+      lines: visible,
     }
   }
 

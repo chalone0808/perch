@@ -31,9 +31,15 @@ test('autowrap and scrolling keep the newest rows', () => {
 })
 
 test('inverse and background sgr mark a selected row and 0 resets it', () => {
-  const s = screen('\x1b[7m> Restore code\x1b[0m\r\n  Restore conversation', 40)
+  // A tinted row alone is not a menu: Claude Code also tints transcript user messages.
+  const s = screen('\x1b[7m> Restore code\x1b[0m\r\n  Restore conversation\r\nEsc to cancel', 40)
+  expect(s.snapshot().menu).toBe(true)
   expect(s.snapshot().lines[0]).toEqual({ text: '> Restore code', highlight: true, selected: true })
   expect(s.snapshot().lines[1]).toEqual({ text: '  Restore conversation', highlight: false, selected: false })
+
+  const plain = screen('\x1b[7m> Restore code\x1b[0m\r\n  Restore conversation', 40)
+  expect(plain.snapshot().menu).toBe(false)
+  expect(plain.snapshot().lines[0]).toEqual({ text: '> Restore code', highlight: true, selected: false })
 })
 
 test('extended background colors also mark a highlight', () => {
@@ -116,11 +122,15 @@ test('charset escape sequences do not leak their final byte', () => {
   expect(lines(s)).toEqual(['one', 'two'])
 })
 
-test('menu is sgr-only; the input caret is a display highlight, not a menu', () => {
-  const s = screen('\x1b[7mselected\x1b[0m\r\n❯ prompt')
-  expect(s.snapshot().menu).toBe(true)
-  expect(s.snapshot().lines[0].selected).toBe(true)
-  expect(s.snapshot().lines[1]).toMatchObject({ highlight: true, selected: false })
-  const t = screen('❯ prompt')
-  expect(t.snapshot().menu).toBe(false)
+test('a dialog footer marks a menu; transcript tints and the prompt caret do not', () => {
+  const menu = screen('\x1b[7mselected\x1b[0m\r\n↑/↓ to move  Enter to continue  Esc to cancel')
+  expect(menu.snapshot().menu).toBe(true)
+  expect(menu.snapshot().lines[0].selected).toBe(true)
+
+  const transcript = screen('\x1b[48;5;236m  my earlier prompt\x1b[49m\r\nreply\r\n❯ prompt')
+  expect(transcript.snapshot().menu).toBe(false)
+  expect(transcript.snapshot().lines.every((line) => !line.selected)).toBe(true)
+
+  const compact = screen('list\r\nesc to close')
+  expect(compact.snapshot().menu).toBe(true)
 })

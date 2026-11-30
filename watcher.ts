@@ -910,30 +910,21 @@ export class Watcher {
         this.emit('terminal_screen', session, { ref: m.id, action: 'close', menu: false })
         return
       }
-      // Do not trust a single Esc or the app's last frame: read the actual screen, dismiss a
-      // menu with spaced Escs (a quick Esc Esc would reopen /rewind), and only release the hold
-      // once the menu is really gone. If it survives, the hold stays so queued prompts cannot be
-      // typed into it, and the sheet keeps control.
+      // Closing always succeeds: read the screen once, press a single Esc if a menu is up, then
+      // release the hold and answer no matter what the screen shows. Repeating Esc would be
+      // harmful — a second Esc at the prompt reopens /rewind — and a detection guess must never
+      // trap the phone. The final `menu` flag is informational; the app closes either way.
       let snap = await this.screen(sock)
-      let hasMenu = this.hasMenu(snap) || (snap == null && m.body?.menu === true)
-      for (let attempt = 0; attempt < 3 && hasMenu; attempt++) {
+      const hadMenu = this.hasMenu(snap) || (snap == null && m.body?.menu === true)
+      if (hadMenu) {
         await this.type(session, ['\x1b'])
-        await Bun.sleep(650)
-        snap = await this.screen(sock)
-        hasMenu = this.hasMenu(snap)
-      }
-      if (hasMenu) {
-        this.emit('terminal_screen', session, {
-          ref: m.id, action: 'close', menu: true,
-          error: 'The terminal menu is still open. Press Esc and try again.',
-          ...(snap ? { cols: snap.cols, rows: snap.rows, cursor: snap.cursor, version: snap.version, lines: snap.lines } : {}),
-        })
-        return
+        await Bun.sleep(400)
+        snap = (await this.screen(sock)) ?? snap
       }
       this.releaseTerminal(session)
       void this.flush(session)
       this.emit('terminal_screen', session, {
-        ref: m.id, action: 'close', menu: false,
+        ref: m.id, action: 'close', menu: hadMenu ? this.hasMenu(snap) : false,
         ...(snap ? { cols: snap.cols, rows: snap.rows, cursor: snap.cursor, version: snap.version, lines: snap.lines } : {}),
       })
       return

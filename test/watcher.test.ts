@@ -926,20 +926,19 @@ test('going home releases the terminal hold', async () => {
   expect(w.terminalActive.has('s1')).toBe(false)
 })
 
-test('terminal close keeps the hold when the menu will not dismiss', async () => {
+test('terminal close always releases; a surviving menu is reported but never retried', async () => {
   const { w, sent } = typing()
   w.terminalOpenDelay = 0
-  w.screen = async () => menuScreen(1)
+  w.screen = async () => menuScreen(1) // the stub never dismisses
   w.receive(msg('terminal', { action: 'open' }))
   await Bun.sleep(20)
   sent.length = 0
   w.receive(msg('terminal', { action: 'close', menu: true }))
-  await Bun.sleep(2300) // three spaced Escs, each followed by a screen read
-  expect(sent).toEqual(['\x1b', '\x1b', '\x1b'])
-  expect(w.terminalActive.has('s1')).toBe(true)
+  await Bun.sleep(700) // one Esc, then a 400 ms screen read
+  expect(sent).toEqual(['\x1b']) // never a second Esc: it would reopen /rewind
+  expect(w.terminalActive.has('s1')).toBe(false) // the phone is never trapped
   const reply = out(w).filter((m) => m.type === 'terminal_screen').pop()
   expect(reply?.body).toMatchObject({ action: 'close', menu: true })
-  expect(String(reply?.body.error)).toContain('still open')
 })
 
 test('a launcher without the menu flag is refused instead of guessing with Esc', async () => {
