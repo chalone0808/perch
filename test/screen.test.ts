@@ -32,8 +32,8 @@ test('autowrap and scrolling keep the newest rows', () => {
 
 test('inverse and background sgr mark a selected row and 0 resets it', () => {
   const s = screen('\x1b[7m> Restore code\x1b[0m\r\n  Restore conversation', 40)
-  expect(s.snapshot().lines[0]).toEqual({ text: '> Restore code', highlight: true })
-  expect(s.snapshot().lines[1]).toEqual({ text: '  Restore conversation', highlight: false })
+  expect(s.snapshot().lines[0]).toEqual({ text: '> Restore code', highlight: true, selected: true })
+  expect(s.snapshot().lines[1]).toEqual({ text: '  Restore conversation', highlight: false, selected: false })
 })
 
 test('extended background colors also mark a highlight', () => {
@@ -44,14 +44,14 @@ test('extended background colors also mark a highlight', () => {
 
 test('a caret selects a row even without sgr', () => {
   const s = screen('\r\n❯ checkpoint one')
-  expect(s.snapshot().lines[1]).toEqual({ text: '❯ checkpoint one', highlight: true })
+  expect(s.snapshot().lines[1]).toEqual({ text: '❯ checkpoint one', highlight: true, selected: false })
 })
 
 test('wide characters take two cells and do not shift the row', () => {
   expect(charWidth('你')).toBe(2)
   expect(charWidth('a')).toBe(1)
   const s = screen('a你b', 10, 2)
-  expect(s.snapshot().lines[0]).toEqual({ text: 'a你b', highlight: false })
+  expect(s.snapshot().lines[0]).toEqual({ text: 'a你b', highlight: false, selected: false })
 })
 
 test('alternate screen swaps buffers and restores the main one', () => {
@@ -108,4 +108,19 @@ test('insert/delete lines and chars are supported', () => {
   expect(lines(s)).toEqual(['oe', '', 'two'])
   s.write('\x1b[2;1H\x1b[1M')
   expect(lines(s)).toEqual(['oe', 'two'])
+})
+
+
+test('charset escape sequences do not leak their final byte', () => {
+  const s = screen('\x1b(Bone\x1b)0\r\ntwo')
+  expect(lines(s)).toEqual(['one', 'two'])
+})
+
+test('menu is sgr-only; the input caret is a display highlight, not a menu', () => {
+  const s = screen('\x1b[7mselected\x1b[0m\r\n❯ prompt')
+  expect(s.snapshot().menu).toBe(true)
+  expect(s.snapshot().lines[0].selected).toBe(true)
+  expect(s.snapshot().lines[1]).toMatchObject({ highlight: true, selected: false })
+  const t = screen('❯ prompt')
+  expect(t.snapshot().menu).toBe(false)
 })

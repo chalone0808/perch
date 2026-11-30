@@ -880,6 +880,13 @@ export class Watcher {
     return Number.isFinite(at) && Date.now() - at > 10_000
   }
 
+  private hasMenu(snap: ScreenSnapshot | null) {
+    if (!snap) return false
+    if (typeof snap.menu === 'boolean') return snap.menu
+    // Older launchers report only the display highlight; use the best available signal.
+    return snap.lines.some((line) => line.selected === true || line.highlight === true)
+  }
+
   private terminalError(session: string, m: Msg, action: string, error: string) {
     this.emit('terminal_screen', session, { ref: m.id, action, error })
   }
@@ -892,10 +899,37 @@ export class Watcher {
     if (action !== 'close' && this.staleTerminal(m)) return
     const sock = this.sessionSocket(session)
     if (action === 'close') {
-      const menu = m.body?.menu === true
+      if (!sock) {
+        this.releaseTerminal(session)
+        this.emit('terminal_screen', session, { ref: m.id, action: 'close', menu: false })
+        return
+      }
+      // Do not trust a single Esc or the app's last frame: read the actual screen, dismiss a
+      // menu with spaced Escs (a quick Esc Esc would reopen /rewind), and only release the hold
+      // once the menu is really gone. If it survives, the hold stays so queued prompts cannot be
+      // typed into it, and the sheet keeps control.
+      let snap = await this.screen(sock)
+      let hasMenu = this.hasMenu(snap) || (snap == null && m.body?.menu === true)
+      for (let attempt = 0; attempt < 3 && hasMenu; attempt++) {
+        await this.type(session, ['\x1b'])
+        await Bun.sleep(650)
+        snap = await this.screen(sock)
+        hasMenu = this.hasMenu(snap)
+      }
+      if (hasMenu) {
+        this.emit('terminal_screen', session, {
+          ref: m.id, action: 'close', menu: true,
+          error: 'The terminal menu is still open. Press Esc and try again.',
+          ...(snap ? { cols: snap.cols, rows: snap.rows, cursor: snap.cursor, version: snap.version, lines: snap.lines } : {}),
+        })
+        return
+      }
       this.releaseTerminal(session)
-      if (menu && sock) await this.type(session, ['\x1b'])
       void this.flush(session)
+      this.emit('terminal_screen', session, {
+        ref: m.id, action: 'close', menu: false,
+        ...(snap ? { cols: snap.cols, rows: snap.rows, cursor: snap.cursor, version: snap.version, lines: snap.lines } : {}),
+      })
       return
     }
     if (!sock) return this.terminalError(session, m, action, 'This session was not started with `perch claude`.')

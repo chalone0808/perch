@@ -6,7 +6,7 @@
 // grammar to track text, highlights, scrolling, resizing and the alternate screen. It is
 // deliberately dependency-free: the client is installed as a bare Bun tree.
 
-export type ScreenLine = { text: string; highlight: boolean }
+export type ScreenLine = { text: string; highlight: boolean; selected: boolean }
 
 export type ScreenSnapshot = {
   cols: number
@@ -14,6 +14,9 @@ export type ScreenSnapshot = {
   cursor: { row: number; col: number }
   version: number
   appCursor: boolean
+  /// A menu selection is present (an SGR-highlighted row). Unlike `lines[].highlight`, this is
+  /// not set by the ordinary `❯` input prompt.
+  menu: boolean
   lines: ScreenLine[]
 }
 
@@ -69,7 +72,7 @@ export class TerminalScreen {
   private background = false
   private version = 1
   private decoder = new TextDecoder()
-  private state: 'ground' | 'esc' | 'csi' | 'osc' = 'ground'
+  private state: 'ground' | 'esc' | 'escSeq' | 'csi' | 'osc' = 'ground'
   private params = ''
   private oscEsc = false
 
@@ -132,20 +135,24 @@ export class TerminalScreen {
   snapshot(): ScreenSnapshot {
     const grid = this.grid()
     const lines: ScreenLine[] = []
+    let menu = false
     for (let r = 0; r < this._rows; r++) {
       const cells = grid[r]
       let text = ''
-      let highlight = false
+      let selected = false
       for (let c = 0; c < this._cols; c++) {
         const cell = cells[c]
         if (cell.cont) continue
         text += cell.ch
-        if (cell.highlight) highlight = true
+        if (cell.highlight) selected = true
       }
       // Claude Code's older menus mark the selected row with a caret rather than a background.
+      // `selected` is the SGR-only signal used for menu close/key decisions; `highlight` also
+      // covers the ordinary `❯` input prompt for display.
       text = text.replace(/\s+$/, '')
-      if (!highlight && text.trimStart().startsWith('❯')) highlight = true
-      lines.push({ text, highlight })
+      const caret = text.trimStart().startsWith('❯')
+      if (selected) menu = true
+      lines.push({ text, highlight: selected || caret, selected })
     }
     let last = lines.length - 1
     while (last > 0 && !lines[last].text && !lines[last].highlight) last--
@@ -155,6 +162,7 @@ export class TerminalScreen {
       cursor: { row: this.row, col: this.col },
       version: this.version,
       appCursor: this.appCursor,
+      menu,
       lines: lines.slice(0, last + 1),
     }
   }
@@ -179,6 +187,17 @@ export class TerminalScreen {
       if (ch === 'D') { this.lineFeed(); return }
       if (ch === 'E') { this.lineFeed(); this.col = 0; return }
       if (ch === 'M') { this.reverseIndex(); return }
+      const code = ch.codePointAt(0) ?? 0
+      if (code >= 0x20 && code <= 0x2f) { this.state = 'escSeq'; return }
+      return
+    }
+    if (this.state === 'escSeq') {
+      // An escape sequence with intermediate bytes, e.g. ESC ( B (select US-ASCII) or ESC # 8.
+      // The final byte is part of the sequence; printing it leaked the "B" at the start of
+      // Claude Code's selected rewind row.
+      const code = ch.codePointAt(0) ?? 0
+      if (code >= 0x20 && code <= 0x2f) return
+      this.state = 'ground'
       return
     }
     if (this.state === 'csi') {

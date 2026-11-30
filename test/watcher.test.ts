@@ -827,19 +827,29 @@ test('an update request is refused outside a git checkout', async () => {
   expect(String(result?.body.error)).toContain('not a git checkout')
 })
 
-const menuScreen = (version: number, selected = '❯ one') => ({
+const menuScreen = (version: number, selected = '❯ one', open = true) => ({
   cols: 80,
   rows: 24,
   cursor: { row: 1, col: 2 },
   version,
   appCursor: false,
-  lines: [{ text: 'Rewind', highlight: false }, { text: selected, highlight: true }],
+  menu: open,
+  lines: [
+    { text: 'Rewind', highlight: false, selected: false },
+    { text: selected, highlight: open, selected: open },
+  ],
 })
 
-test('terminal open returns the launcher screen and holds prompts until close', async () => {
+test('terminal open returns the launcher screen and holds prompts until a verified close', async () => {
   const { w, sent } = typing()
   w.terminalOpenDelay = 0
-  w.screen = async () => menuScreen(1)
+  let open = true
+  w.screen = async () => menuScreen(1, open ? '❯ one' : '❯ prompt', open)
+  w.keys = async (_sock, data) => {
+    sent.push(data)
+    if (data === '\x1b') open = false
+    return true
+  }
   w.receive(msg('terminal', { action: 'open' }, 's1', 'open-1'))
   await Bun.sleep(20)
   const screen = out(w).find((m) => m.type === 'terminal_screen')
@@ -851,10 +861,12 @@ test('terminal open returns the launcher screen and holds prompts until close', 
   expect(sent).toEqual([])
 
   w.receive(msg('terminal', { action: 'close', menu: true }))
-  await Bun.sleep(50)
+  await Bun.sleep(800) // the close waits 650 ms before re-reading the screen
   expect(sent[0]).toBe('\x1b')
   expect(sent.some((k) => k.includes('should wait'))).toBe(true)
   expect(w.terminalActive.has('s1')).toBe(false)
+  const closed = out(w).filter((m) => m.type === 'terminal_screen').pop()
+  expect(closed?.body).toMatchObject({ action: 'close', menu: false })
 })
 
 test('terminal keys types arrows (application cursor aware) and returns the new screen', async () => {
@@ -885,6 +897,7 @@ test('stale keys are ignored and close without a menu does not send escape', asy
   await Bun.sleep(30)
   expect(sent).toEqual([])
 
+  w.screen = async () => menuScreen(1, '❯ prompt', false)
   w.receive(msg('terminal', { action: 'close', menu: false }))
   await Bun.sleep(20)
   expect(sent).toEqual([])
@@ -911,4 +924,20 @@ test('going home releases the terminal hold', async () => {
   expect(w.terminalActive.has('s1')).toBe(true)
   w.receive(msg('presence', { away: false }, null as any))
   expect(w.terminalActive.has('s1')).toBe(false)
+})
+
+test('terminal close keeps the hold when the menu will not dismiss', async () => {
+  const { w, sent } = typing()
+  w.terminalOpenDelay = 0
+  w.screen = async () => menuScreen(1)
+  w.receive(msg('terminal', { action: 'open' }))
+  await Bun.sleep(20)
+  sent.length = 0
+  w.receive(msg('terminal', { action: 'close', menu: true }))
+  await Bun.sleep(2300) // three spaced Escs, each followed by a screen read
+  expect(sent).toEqual(['\x1b', '\x1b', '\x1b'])
+  expect(w.terminalActive.has('s1')).toBe(true)
+  const reply = out(w).filter((m) => m.type === 'terminal_screen').pop()
+  expect(reply?.body).toMatchObject({ action: 'close', menu: true })
+  expect(String(reply?.body.error)).toContain('still open')
 })
