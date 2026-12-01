@@ -589,6 +589,90 @@ test('tool activity: a compact, one-line summary and a detail, never the whole i
   expect(toolSummary('Grep', { pattern: 'TODO', path: 'lib' }).summary).toBe('TODO')
 })
 
+const turns = (w: Watcher) => out(w).filter((m) => m.type === 'turn').map((m) => m.body.working)
+
+test('turn tracks the real active set and waits for the relay capability', async () => {
+  const { w } = typing()
+  w.relayProtocol = 4
+  w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Read', tool_input: { file_path: '/x/a.ts' } })
+  expect(turns(w)).toEqual([true])
+  w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Bash', tool_input: {} })
+  expect(turns(w)).toEqual([true]) // already active: no duplicate
+
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(turns(w)).toEqual([true, false])
+
+  w.receive(msg('interrupt', {}))
+  await settle()
+  expect(turns(w)).toEqual([true, false]) // already idle
+
+  w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Read', tool_input: {} })
+  expect(turns(w)).toEqual([true, false, true])
+
+  w.receive(msg('interrupt', {}))
+  await settle()
+  expect(turns(w)).toEqual([true, false, true, false])
+
+  w.end('s1', 'test')
+  expect(turns(w)).toEqual([true, false, true, false])
+})
+
+test('turn stays silent until the relay advertises protocol 4', async () => {
+  const { w } = typing()
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'before the handshake' })
+  expect(turns(w)).toEqual([])
+  w.relayProtocol = 4
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(turns(w)).toEqual([false]) // the next transition corrects the fallback
+})
+
+test('a phone-typed prompt reports the turn before the early return', async () => {
+  const { w } = typing()
+  w.relayProtocol = 4
+  w.receive(msg('prompt', { text: 'from the phone' }))
+  await settle()
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from the phone' })
+  expect(turns(w)).toEqual([true])
+})
+
+test('a permission request starts the turn; stop ends it', async () => {
+  const { w } = typing()
+  w.relayProtocol = 4
+  void w.permission({ session_id: 's1', tool_name: 'Bash', tool_input: {} })
+  expect(turns(w)).toEqual([true])
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(turns(w)).toEqual([true, false])
+})
+
+test('sync records the relay capability and reports already-active sessions', async () => {
+  const { generateKeyPairSync } = await import('node:crypto')
+  const mk = () => new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
+  const machine = mk()
+  const { w } = typing()
+  w.active.add('s1') // a turn began before the handshake
+  w.sessionStart({ session_id: 's2', cwd: '/y', keys: '/tmp/k2.sock' }) // live but idle
+  const seen: any[] = []
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const b = await req.json()
+      seen.push(b)
+      // A later poll must not ack the handshake's turn rows out of the outbox before the test reads them.
+      if (seen.length > 1) await Bun.sleep(50)
+      return Response.json({
+        acked: seen.length === 1 ? b.outbox.map((m: Msg) => m.id) : [],
+        inbox: [], cursor: 0, phones: [], relay_protocol: 4,
+      })
+    },
+  })
+  w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
+  while (w.relayProtocol !== 4 || turns(w).length < 2) await Bun.sleep(5)
+  server.stop(true)
+  expect(w.relayProtocol).toBe(4)
+  expect(turns(w)).toContain(true) // s1 was active
+  expect(turns(w)).toContain(false) // s2 clears any stale working state
+})
+
 test('a new session in the same terminal ends the old one and fails its queued messages', async () => {
   const { w, sent } = typing({ away: false })
   w.receive(msg('prompt', { text: 'for the old session' }))

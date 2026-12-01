@@ -308,6 +308,9 @@ export class Watcher {
   // in the terminal leaves the hook waiting until it expires), and an expiry after Stop must not
   // block typing for a turn that already ended.
   active = new Set<string>()
+  // The relay tells a protocol-6 laptop that `turn` is accepted. Until then the phone uses its
+  // fallback, so a new client against an old relay never leaves unacked messages in the outbox.
+  relayProtocol = 0
   perms = new Map<string, { session: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
   // Does origin/main contain a commit this checkout does not? Only then is an update useful:
   // local commits on top are not a "new version", and a source install has no git to update from.
@@ -420,6 +423,17 @@ export class Watcher {
     for (const wake of [...this.directWaiters]) wake()
   }
 
+  // The phone's live turn indicator is fed from here: the same set that gates typing also says
+  // whether Claude is actually working. Emit only when the state flips and the relay understands it.
+  setActive(session_id: string, active: boolean) {
+    const was = this.active.has(session_id)
+    if (active) this.active.add(session_id)
+    else this.active.delete(session_id)
+    if (was !== active && this.relayProtocol >= 4) {
+      this.emit('turn', session_id, { working: active })
+    }
+  }
+
   // Publish the session's own slash commands. A new session always gets one; later hooks only send
   // it when the set changed (say, the agent created a skill during the turn).
   refreshCommands(session_id: string, cwd: string | null | undefined, force = false, to?: string[], snapshot = false) {
@@ -478,6 +492,7 @@ export class Watcher {
     session_id: string; cwd: string; keys: string | null; transcript?: string | null; source?: string
   }) {
     this.claim(session_id, keys)
+    this.setActive(session_id, false) // a fresh (or resumed) session starts idle
     if (source === 'compact') {
       // `/compact` rewrites (or replaces) the transcript with a summary of the old history. Pin the
       // read position to the end now: the summary isn't a new reply, and pinning here (rather than
@@ -539,7 +554,7 @@ export class Watcher {
   end(session_id: string, reason: string) {
     const row = this.db.query('select keys from sessions where id = ?').get(session_id) as { keys: string | null } | null
     if (row && row.keys === null) return // already ended
-    this.active.delete(session_id)
+    this.setActive(session_id, false)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
     this.releaseTerminal(session_id)
@@ -563,7 +578,7 @@ export class Watcher {
   // A prompt submitted in the terminal (UserPromptSubmit hook).
   userPrompt({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
     this.claim(session_id, keys ?? null)
-    this.active.add(session_id) // a submitted prompt starts a turn
+    this.setActive(session_id, true) // a submitted prompt starts a turn
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
     this.refreshCommands(session_id, cwd)
     const i = this.typed.findIndex((t) => t.text === text && Date.now() - t.at < 30 * 60_000)
@@ -583,7 +598,7 @@ export class Watcher {
     session_id: string; cwd: string; tool_name: string; tool_input: unknown; keys?: string | null; transcript?: string | null
   }) {
     this.claim(session_id, keys ?? null)
-    this.active.add(session_id) // tools run only inside a turn
+    this.setActive(session_id, true) // tools run only inside a turn
     this.texts(session_id, transcript) // what the agent said before this tool call
     this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
     // These tools open a terminal dialog that does not accept a pasted prompt; hold phone
@@ -602,7 +617,7 @@ export class Watcher {
     this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
     this.emit('agent_reply', session_id, { cwd, text }, this.away)
     this.refreshCommands(session_id, cwd)
-    this.active.delete(session_id)
+    this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open
     this.modal.delete(session_id)
     this.releaseTerminal(session_id)
@@ -611,7 +626,7 @@ export class Watcher {
 
   permission(req: { session_id: string; tool_name: string; tool_input: unknown; keys?: string | null }, signal?: AbortSignal): Promise<Decision | null> {
     this.claim(req.session_id, req.keys ?? null)
-    this.active.add(req.session_id) // a request exists only inside a turn
+    this.setActive(req.session_id, true) // a request exists only inside a turn
     if (!this.away) return Promise.resolve(null) // home: normal terminal prompt
     const request_id = randomUUID()
     const started = Date.now()
@@ -638,7 +653,7 @@ export class Watcher {
     request_id?: unknown; signal?: AbortSignal
   }) {
     this.claim(req.session_id, req.keys ?? null)
-    this.active.add(req.session_id) // a request exists only inside a turn
+    this.setActive(req.session_id, true) // a request exists only inside a turn
     if (!this.away) return { request_id: null } // home: the terminal's own prompt
     const id = typeof req.request_id === 'string' && req.request_id.length <= 64 ? req.request_id : randomUUID()
     const now = Date.now()
@@ -795,7 +810,10 @@ export class Watcher {
         return
       }
       case 'interrupt':
-        return void this.type(s, ['\x1b']).then((ok) => this.emit('interrupted', s, { ref: m.id, ok })) // Esc
+        return void this.type(s, ['\x1b']).then((ok) => {
+          if (ok) this.setActive(s, false)
+          this.emit('interrupted', s, { ref: m.id, ok })
+        }) // Esc
       case 'command': {
         const text = String(m.body.text)
         if (!COMMAND_RE.test(text)) return this.emit('command_result', s, { ref: m.id, ok: false, error: 'invalid command' })
@@ -1130,9 +1148,12 @@ export class Watcher {
           signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(40_000)]),
         })
         if (!res.ok) throw new Error(`sync HTTP ${res.status}`)
-        const { acked, inbox, cursor, phones: listed, cursor_token: nextToken, device_id: nextDeviceId } = (await res.json()) as {
+        const {
+          acked, inbox, cursor, phones: listed, cursor_token: nextToken,
+          device_id: nextDeviceId, relay_protocol: nextRelayProtocol,
+        } = (await res.json()) as {
           acked: string[]; inbox: Msg[]; cursor: number; phones?: { name: string; pubkey: string | null; e2e?: number }[]
-          cursor_token?: string; device_id?: string
+          cursor_token?: string; device_id?: string; relay_protocol?: number
         }
         for (const id of acked) this.db.run('delete from outbox where id = ?', [id])
         const now = (listed ?? []).filter((p): p is { name: string; pubkey: string; e2e?: number } => !!p.pubkey)
@@ -1155,6 +1176,19 @@ export class Watcher {
         if (typeof nextDeviceId === 'string' && nextDeviceId) {
           this.machineId = nextDeviceId
           this.set('device_id', nextDeviceId)
+        }
+        const advertised = Number.isInteger(nextRelayProtocol) ? Number(nextRelayProtocol) : 0
+        if (advertised !== this.relayProtocol) {
+          const was = this.relayProtocol
+          this.relayProtocol = advertised
+          // The handshake arrived after a turn began: report every live session's current state.
+          // Idle sessions also clear a stale "working" left by a previous watcher process.
+          if (was < 4 && advertised >= 4) {
+            const live = this.db.query(`select id from sessions where keys is not null`).all() as { id: string }[]
+            for (const session of live) {
+              this.emit('turn', session.id, { working: this.active.has(session.id) })
+            }
+          }
         }
         failures = 0
       } catch (e) {
