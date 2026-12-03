@@ -817,6 +817,36 @@ test('a prompt sent instead denies a polled approval', async () => {
   })).decision).toEqual({ behavior: 'deny', message: 'use git instead' })
 })
 
+test('a turn end expires a leftover approval so later prompts are typed', async () => {
+  const { w, sent } = typing()
+  w.permWaitMs = 5000
+  const waiting = w.startPermission({
+    session_id: 's1', tool_name: 'AskUserQuestion', tool_input: {}, request_id: 'req-6',
+  })
+  await Bun.sleep(5)
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(await waiting).toMatchObject({ request_id: 'req-6', status: 'expired' })
+  expect(out(w).find((m) => m.type === 'request_expired')?.body).toEqual({ request_id: 'req-6' })
+
+  // The stale row must not swallow the next prompt as a denial of the old question.
+  w.receive(msg('prompt', { text: 'try again' }))
+  await settle()
+  expect(sent).toEqual([PASTE('try again'), '\r'])
+})
+
+test('a successful interrupt expires a leftover approval', async () => {
+  const { w } = typing()
+  w.permWaitMs = 5000
+  const waiting = w.startPermission({
+    session_id: 's1', tool_name: 'AskUserQuestion', tool_input: {}, request_id: 'req-7',
+  })
+  await Bun.sleep(5)
+  w.receive(msg('interrupt', {}))
+  await Bun.sleep(20)
+  expect(await waiting).toMatchObject({ request_id: 'req-7', status: 'expired' })
+  expect(out(w).find((m) => m.type === 'request_expired')?.body).toEqual({ request_id: 'req-7' })
+})
+
 test('an update request is refused outside a git checkout', async () => {
   const { w } = typing()
   w.updateDir = mkdtempSync(join(tmpdir(), 'perch-update-'))
