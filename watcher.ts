@@ -559,20 +559,34 @@ export class Watcher {
     this.modal.delete(session_id)
     this.releaseTerminal(session_id)
     this.db.run('update sessions set keys = null where id = ?', [session_id])
-    const endedAt = Date.now()
-    for (const p of this.db.query(
-      'select id from pending_perms where session_id = ? and decision is null and expired = 0',
-    ).all(session_id) as { id: string }[]) {
-      this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ?', [endedAt, p.id])
-      this.wakePermission(p.id, null, true)
-      this.emit('request_expired', session_id, { request_id: p.id })
-    }
+    this.expireApprovals(session_id)
     const queued = this.db.query(`select id from inbox where session_id = ? and state = 'queued'`).all(session_id) as { id: string }[]
     if (queued.length) {
       this.db.run(`update inbox set state = 'failed' where session_id = ? and state = 'queued'`, [session_id])
       this.emit('delivery_failed', session_id, { ids: queued.map((r) => r.id), error: 'session ended' }, this.away)
     }
     this.emit('session_end', session_id, { reason })
+  }
+
+  // A pending approval cannot outlive the turn that asked it. When a turn stops, a question was
+  // answered at the terminal or abandoned; release its hook and close the phone's card so a later
+  // prompt is not mistaken for an answer to a question nobody can see anymore.
+  private expireApprovals(session_id: string) {
+    for (const [request_id, p] of [...this.perms]) {
+      if (p.session !== session_id) continue
+      this.perms.delete(request_id)
+      p.resolve(null)
+      this.emit('request_expired', session_id, { request_id })
+    }
+    const now = Date.now()
+    const pending = this.db.query(
+      'select id from pending_perms where session_id = ? and decision is null and expired = 0',
+    ).all(session_id) as { id: string }[]
+    for (const r of pending) {
+      this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ?', [now, r.id])
+      this.wakePermission(r.id, null, true)
+      this.emit('request_expired', session_id, { request_id: r.id })
+    }
   }
 
   // A prompt submitted in the terminal (UserPromptSubmit hook).
@@ -620,6 +634,7 @@ export class Watcher {
     this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open
     this.modal.delete(session_id)
+    this.expireApprovals(session_id)
     this.releaseTerminal(session_id)
     return this.flush(session_id)
   }
@@ -811,7 +826,12 @@ export class Watcher {
       }
       case 'interrupt':
         return void this.type(s, ['\x1b']).then((ok) => {
-          if (ok) this.setActive(s, false)
+          if (ok) {
+            this.setActive(s, false)
+            this.modal.delete(s)
+            this.blocked.delete(s)
+            this.expireApprovals(s)
+          }
           this.emit('interrupted', s, { ref: m.id, ok })
         }) // Esc
       case 'command': {
