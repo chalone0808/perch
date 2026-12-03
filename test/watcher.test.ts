@@ -172,7 +172,7 @@ test('repeated message ids are ignored', async () => {
   expect(sent).toEqual([PASTE('once'), '\r'])
 })
 
-test('approvals: home → terminal; away → phone decides; a message meanwhile denies with that text', async () => {
+test('approvals: home → terminal; away → phone decides; a message meanwhile waits', async () => {
   const { w, sent } = typing({ away: false })
   expect(await w.permission({ session_id: 's1', tool_name: 'Bash', tool_input: {} })).toBeNull()
 
@@ -184,8 +184,17 @@ test('approvals: home → terminal; away → phone decides; a message meanwhile 
 
   const p2 = w.permission({ session_id: 's1', tool_name: 'Bash', tool_input: {} })
   w.receive(msg('prompt', { text: 'use git instead' }))
-  expect(await p2).toEqual({ behavior: 'deny', message: 'use git instead' })
-  expect(sent).toEqual([]) // never typed into the open dialog
+  await settle()
+  expect(sent).toEqual([]) // queued; never typed into the open dialog
+
+  const req2 = out(w).filter((m) => m.type === 'needs_attention').at(-1)
+  w.receive(msg('decision', { request_id: req2.body.request_id, behavior: 'allow' }))
+  expect(await p2).toEqual({ behavior: 'allow' })
+  await settle()
+  expect(sent).toEqual([]) // still waits for the turn to finish
+
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(sent).toEqual([PASTE('use git instead'), '\r'])
 })
 
 test('an approval that timed out closes on the phone and blocks typing until the turn ends', async () => {
@@ -807,14 +816,21 @@ test('release hands a polled approval back to the terminal', async () => {
   })).toMatchObject({ status: 'expired' })
 })
 
-test('a prompt sent instead denies a polled approval', async () => {
-  const { w } = typing()
-  w.permWaitMs = 5
-  await w.startPermission({ session_id: 's1', tool_name: 'Bash', tool_input: {}, request_id: 'req-5' })
-  w.receive(msg('prompt', { text: 'use git instead' }))
-  expect((await w.startPermission({
-    session_id: 's1', tool_name: 'Bash', tool_input: {}, request_id: 'req-5',
-  })).decision).toEqual({ behavior: 'deny', message: 'use git instead' })
+test('a prompt sent while an approval is pending waits for the turn to end', async () => {
+  const { w, sent } = typing()
+  w.permWaitMs = 5000
+  const waiting = w.startPermission({
+    session_id: 's1', tool_name: 'AskUserQuestion', tool_input: {}, request_id: 'req-5',
+  })
+  await Bun.sleep(5)
+  w.receive(msg('prompt', { text: 'try again' }))
+  await settle()
+  expect(sent).toEqual([]) // the open dialog owns the input; the message is queued
+
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done' })
+  expect(await waiting).toMatchObject({ request_id: 'req-5', status: 'expired' })
+  await settle()
+  expect(sent).toEqual([PASTE('try again'), '\r'])
 })
 
 test('a turn end expires a leftover approval so later prompts are typed', async () => {
