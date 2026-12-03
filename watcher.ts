@@ -762,31 +762,12 @@ export class Watcher {
     if (!fresh) return // at-least-once delivery: drop repeats
     const s = m.session_id!
     switch (m.type) {
-      case 'prompt': {
-        const waiting = this.db.query(
-          'select id from pending_perms where session_id = ? and decision is null and expired = 0 order by created limit 1',
-        ).get(s) as { id: string } | null
-        if (waiting) {
-          // a message while an approval is pending means "no, do this instead"
-          const decision: Decision = { behavior: 'deny', message: String(m.body.text) }
-          this.db.run('update pending_perms set decision = ?, decided_at = ? where id = ?', [JSON.stringify(decision), Date.now(), waiting.id])
-          this.wakePermission(waiting.id, decision)
-          this.db.run(`update inbox set state = 'delivered' where id = ?`, [m.id])
-          this.emit('delivered', s, { ids: [m.id] })
-          return
-        }
-        const perm = [...this.perms].find(([, p]) => p.session === s)
-        if (perm) {
-          // a message while an approval is pending means "no, do this instead"
-          this.perms.delete(perm[0])
-          perm[1].resolve({ behavior: 'deny', message: m.body.text })
-          this.db.run(`update inbox set state = 'delivered' where id = ?`, [m.id])
-          this.emit('delivered', s, { ids: [m.id] })
-          return
-        }
+      case 'prompt':
+        // A question or approval cannot be answered by a chat message. Hold the message until
+        // Claude finishes the turn; by then any dialog was answered at the terminal or on the
+        // phone, and `stop`/`interrupt` clears the approvals before typing the queue.
         this.db.run(`update inbox set state = 'queued' where id = ?`, [m.id])
         return void this.flush(s)
-      }
       case 'decision': {
         if (typeof m.body.request_id !== 'string') return
         const requestId = m.body.request_id
@@ -831,6 +812,7 @@ export class Watcher {
             this.modal.delete(s)
             this.blocked.delete(s)
             this.expireApprovals(s)
+            void this.flush(s)
           }
           this.emit('interrupted', s, { ref: m.id, ok })
         }) // Esc
@@ -888,7 +870,11 @@ export class Watcher {
   // Typing is only safe when nobody is at the keyboard (away), no terminal dialog can be open,
   // and the phone is not holding the session open on a terminal menu.
   canDrive(session: string) {
-    return this.away && !this.modal.has(session) && !this.blocked.has(session) && ![...this.perms.values()].some((p) => p.session === session)
+    const approval = this.db.query(
+      'select 1 from pending_perms where session_id = ? and decision is null and expired = 0 limit 1',
+    ).get(session)
+    return this.away && !approval && !this.modal.has(session) && !this.blocked.has(session) &&
+      ![...this.perms.values()].some((p) => p.session === session)
   }
 
   canType(session: string) {
