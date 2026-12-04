@@ -502,6 +502,9 @@ test('sync: encrypted both ways; unsealed or stranger messages are dropped', asy
   expect(seen[0].version).toBe(VERSION)
   expect(seen[0].protocol).toBe(PROTOCOL)
   const reply = seen[1].outbox.find((m: Msg) => m.type === 'agent_reply')
+  // The push filter gets an opaque per-session tag for each phone; other message types stay lean.
+  expect(reply.push_tags).toEqual({ [phone.pub]: machine.pushTag(phone.pub, 's1') })
+  expect(seen[1].outbox.find((m: Msg) => m.type === 'session_start').push_tags).toBeUndefined()
   expect(JSON.stringify(reply.body)).not.toContain('done')
   expect(phone.open('up', reply, [machine.pub])?.body).toEqual({ cwd: '/x', text: 'done' })
   expect(phone.open('up', { ...reply, session_id: 's2' }, [machine.pub])).toBeNull() // moved to another session

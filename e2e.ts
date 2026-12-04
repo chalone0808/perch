@@ -22,6 +22,7 @@ type Meta = { id: string; type: string; session_id?: string | null; ts?: string 
 
 const E2E_INFO = 'perch-e2e-v1'
 const DIRECT_INFO = 'perch-direct-v1'
+const PUSH_TAG_INFO = 'perch-push-tag-v1'
 // up/down: message bodies. push: the short preview a phone's notification shows, sealed apart from
 // the body so the relay can't pass one off as the other.
 type Dir = 'up' | 'down' | 'push'
@@ -72,6 +73,14 @@ export class Keys {
     let k = this.cache.get(peer)
     if (!k) this.cache.set(peer, (k = this.derive(peer, E2E_INFO)))
     return k
+  }
+
+  /// An opaque per-session tag for one phone's push filtering. Both sides derive the HMAC key
+  /// from their pair secret, so the relay can match a muted tag without learning the session id.
+  pushTag(peer: string, session: string): string | null {
+    if (!isPub(peer) || !session) return null
+    const mac = createHmac('sha256', this.derive(peer, PUSH_TAG_INFO)).update(session).digest()
+    return Buffer.from(mac.subarray(0, 16)).toString('base64url')
   }
 
   /// The key used to authenticate direct HTTP requests, separate from message encryption.

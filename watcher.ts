@@ -25,7 +25,11 @@ export type Msg = {
   /// Set on an agent_reply written between tool calls. The relay can silence just those pushes
   /// per phone; the body's own `partial` flag is sealed and invisible to it.
   partial?: boolean
+  /// Per-recipient opaque tags, keyed by phone public key, used only for push filtering.
+  push_tags?: Record<string, string>
 }
+// The only up messages the relay can turn into a notification; no tags are attached to the rest.
+const PUSH_TAG_TYPES = new Set(['agent_reply', 'needs_attention', 'task_note', 'compact', 'delivery_failed'])
 type Decision = { behavior: 'allow' | 'deny'; message?: string; updatedInput?: unknown; updatedPermissions?: unknown[] }
 
 // Turn the phone's choice into the hook's decision. The phone sends only choices (answers, a mode);
@@ -1150,8 +1154,12 @@ export class Watcher {
           const to = m.to?.length ? m.to : phones.map((p) => p.pubkey)
           const preview = this.pushPreview(m)
           const v = this.formatFor(to)
+          const tags = m.session_id && PUSH_TAG_TYPES.has(m.type)
+            ? Object.fromEntries(to.filter(isPub).map((pub) => [pub, keys.pushTag(pub, m.session_id!)]))
+            : null
           return {
             ...keys.sealMessage('up', m, to, v),
+            ...(tags ? { push_tags: tags } : {}),
             ...(preview ? { preview: keys.seal('push', { ...m, body: preview }, to, v) } : {}),
           }
         })
