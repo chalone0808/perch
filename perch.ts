@@ -49,6 +49,9 @@ switch (cmd) {
         Stop: [{ hooks: [{ type: 'command', command: hook('stop') }] }],
         UserPromptSubmit: [{ hooks: [{ type: 'command', command: hook('prompt') }] }],
         PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hook('tool'), timeout: 10 }] }],
+        // Interactive dialogs answered in the terminal leave their PermissionRequest hook polling;
+        // the tool completing tells the watcher to close the phone card as answered-at-the-laptop.
+        PostToolUse: [{ matcher: 'AskUserQuestion|ExitPlanMode', hooks: [{ type: 'command', command: hook('result'), timeout: 10 }] }],
         // Longest a phone answer can take: 7 days by default. After that the hook is cancelled, the
         // terminal prompt takes over, and the phone is told the request expired. Switching to Home
         // releases pending requests to the terminal immediately.

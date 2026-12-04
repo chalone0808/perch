@@ -975,6 +975,32 @@ test('a prompt sent while an approval is pending waits for the turn to end', asy
   expect(sent).toEqual([PASTE('try again'), '\r'])
 })
 
+test('a terminal answer closes the phone card as answered and resumes typing', async () => {
+  const { w, sent } = typing()
+  w.permWaitMs = 5000
+  const waiting = w.startPermission({
+    session_id: 's1', tool_name: 'AskUserQuestion', tool_input: {}, request_id: 'req-8',
+  })
+  await Bun.sleep(5)
+  w.receive(msg('prompt', { text: 'next' }))
+  await settle()
+  expect(sent).toEqual([]) // the open dialog owns the input; the message is queued
+
+  // Claude Code applied the answer typed in the terminal. Its orphaned PermissionRequest hook
+  // still polls, but the tool completing settles the card and frees the queue.
+  w.answeredAtLaptop({ session_id: 's1', tool_name: 'AskUserQuestion' })
+  expect(await waiting).toMatchObject({ request_id: 'req-8', status: 'expired' })
+  expect(out(w).find((m) => m.type === 'request_expired')?.body)
+    .toEqual({ request_id: 'req-8', answered: true, tool_name: 'AskUserQuestion' })
+  await settle()
+  expect(sent).toEqual([PASTE('next'), '\r'])
+
+  // A late phone tap is refused instead of being recorded as an answer nobody used.
+  w.receive(msg('decision', { request_id: 'req-8', behavior: 'allow' }))
+  await settle()
+  expect(out(w).find((m) => m.type === 'decision_result')?.body).toMatchObject({ ok: false })
+})
+
 test('a turn end expires a leftover approval so later prompts are typed', async () => {
   const { w, sent } = typing()
   w.permWaitMs = 5000

@@ -597,6 +597,31 @@ export class Watcher {
     }
   }
 
+  // PostToolUse for an interactive dialog. Claude Code applies whichever answer comes first and
+  // does not kill the losing PermissionRequest hook: when the user answers in the terminal, that
+  // hook (and its pending row) lives on, keeping the phone card open, refusing late taps as if
+  // they mattered, and holding queued prompts. The tool completing proves the terminal answered,
+  // so close the row here, tell the phone it was answered at the laptop, and resume typing.
+  answeredAtLaptop({ session_id, tool_name }: { session_id?: string; tool_name?: string }) {
+    if (!session_id) return
+    const rows = this.db.query(
+      'select id from pending_perms where session_id = ? and decision is null and expired = 0',
+    ).all(session_id) as { id: string }[]
+    const now = Date.now()
+    for (const r of rows) {
+      this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ?', [now, r.id])
+      this.wakePermission(r.id, null, true)
+      this.emit('request_expired', session_id, {
+        request_id: r.id,
+        answered: true,
+        ...(tool_name ? { tool_name } : {}),
+      })
+    }
+    if (!rows.length) return
+    this.modal.delete(session_id)
+    void this.flush(session_id)
+  }
+
   // A prompt submitted in the terminal (UserPromptSubmit hook).
   userPrompt({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
     this.claim(session_id, keys ?? null)
@@ -676,7 +701,6 @@ export class Watcher {
     request_id?: unknown; signal?: AbortSignal
   }) {
     this.claim(req.session_id, req.keys ?? null)
-    this.setActive(req.session_id, true) // a request exists only inside a turn
     if (!this.away) return { request_id: null } // home: the terminal's own prompt
     const id = typeof req.request_id === 'string' && req.request_id.length <= 64 ? req.request_id : randomUUID()
     const now = Date.now()
@@ -691,6 +715,9 @@ export class Watcher {
     if (!row) return { request_id: id, status: 'expired' }
     if (row.expired) return { request_id: id, status: 'expired' }
     if (row.decision) return { request_id: id, decision: JSON.parse(row.decision) }
+    // Only a live request means the turn is still waiting on this hook. A late poll after the
+    // tool completed must not resurrect the session's working state.
+    this.setActive(req.session_id, true)
     return await new Promise<{ request_id: string; decision?: Decision; status?: string }>((resolve) => {
       const done = (decision: Decision | null, expired = false) => {
         clearTimeout(timer)
@@ -1417,6 +1444,7 @@ export function serve(w: Watcher, unix = SOCK) {
         case '/hook/stop': return json((await w.stop(b)) ?? {})
         case '/hook/prompt': return json(w.userPrompt(b) ?? {})
         case '/hook/tool': return json(w.activity(b) ?? {})
+        case '/hook/result': return json(w.answeredAtLaptop(b) ?? {})
         case '/hook/end': return json({ ok: w.endFromHook(b) })
         case '/hook/permission':
           return b?.poll === true

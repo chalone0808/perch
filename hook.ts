@@ -79,6 +79,10 @@ try {
         session_id, cwd: input.cwd, tool_name: input.tool_name, tool_input: input.tool_input, keys, transcript,
       })
       break
+    case 'result':
+      // The terminal answered an interactive dialog; close its phone card and free the queue.
+      await call('/hook/result', { session_id, tool_name: input.tool_name, keys })
+      break
     case 'end':
       await call('/hook/end', { session_id, cwd: input.cwd, reason: input.reason ?? 'other', keys })
       break
