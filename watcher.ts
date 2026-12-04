@@ -321,28 +321,42 @@ export class Watcher {
   perms = new Map<string, { session: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
   // Does origin/main contain a commit this checkout does not? Only then is an update useful:
   // local commits on top are not a "new version", and a source install has no git to update from.
+  // Returns the same snapshot it stores, or null when the checkout or the remote cannot be read.
   async checkForUpdate() {
-    const dir = this.updateDir
     try {
-      if (!existsSync(`${dir}/.git`)) return
-      // Async git: a slow fetch must not block the watcher's long-polls.
-      const git = async (args: string[]) => {
-        const p = Bun.spawn(['git', '-C', dir, ...args], { stdout: 'pipe', stderr: 'pipe' })
-        const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()])
-        return { code, out }
-      }
-      if ((await git(['fetch', '--quiet', 'origin', 'main'])).code !== 0) return // offline: keep the last check
-      const head = (await git(['rev-parse', 'HEAD'])).out.trim()
-      const remote = (await git(['rev-parse', 'origin/main'])).out.trim()
-      if (!head || !remote) return
-      const available = head !== remote && (await git(['merge-base', '--is-ancestor', head, remote])).code === 0
+      if (!existsSync(`${this.updateDir}/.git`)) return null
+      if ((await this.git(['fetch', '--quiet', 'origin', 'main'])).code !== 0) return null // offline: keep the last check
+      const head = (await this.git(['rev-parse', 'HEAD'])).out.trim()
+      const remote = (await this.git(['rev-parse', 'origin/main'])).out.trim()
+      if (!head || !remote) return null
+      const available = head !== remote && (await this.git(['merge-base', '--is-ancestor', head, remote])).code === 0
       this.clientUpdate = {
         available,
         latest: available ? remote.slice(0, 8) : null,
         checked: Date.now(),
       }
       this.set('client_update', JSON.stringify(this.clientUpdate))
-    } catch {}
+      return this.clientUpdate
+    } catch { return null }
+  }
+
+  // Async git in the update checkout: a slow fetch must not block the watcher's long-polls.
+  // Overridable so tests exercise checks and updates without a real repository.
+  git = async (args: string[]) => {
+    const p = Bun.spawn(['git', '-C', this.updateDir, ...args], { stdout: 'pipe', stderr: 'pipe' })
+    const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()])
+    return { code, out }
+  }
+
+  // The pull itself is synchronous on purpose: an update must finish before the restart.
+  gitSync = (args: string[]) =>
+    Bun.spawnSync(['git', '-C', this.updateDir, ...args], { stdout: 'pipe', stderr: 'pipe' })
+
+  // Restarts into the pulled checkout. Overridable so tests never launch a second watcher.
+  restart = () => {
+    Bun.spawn([process.execPath, `${this.updateDir}/perch.ts`, 'restart'], {
+      detached: true, stdio: ['ignore', 'ignore', 'ignore'],
+    }).unref()
   }
 
   // Polled permission requests: the DB row is the source of truth; waiters let the current short
@@ -362,6 +376,8 @@ export class Watcher {
   machineId?: string
   // The laptop's own check for a newer client, reported to phones; null until checked.
   clientUpdate: { available: boolean; latest: string | null; checked: number } | null = null
+  // A phone entering several chats at once must not run git for each one.
+  lastUpdateCheck = 0
   updateDir = import.meta.dir
   key?: string // this machine's public key, once syncing
   keyDelay = 100 // ms between key chunks, so Enter isn't swallowed into a paste
@@ -825,22 +841,34 @@ export class Watcher {
         return p.resolve(toDecision(p.tool, p.input, m.body))
       }
       case 'update': {
-        const reply = (ok: boolean, error?: string) =>
-          this.emit('update_result', s, { ref: m.id, ok, ...(error ? { error } : {}) })
-        if (Date.now() - Number(this.get('last_update') ?? 0) < 5 * 60_000) return reply(false, 'already updated recently')
-        if (!existsSync(`${this.updateDir}/.git`)) return reply(false, 'this perch is not a git checkout; update it manually')
-        const pull = Bun.spawnSync(['git', '-C', this.updateDir, 'pull', '--ff-only'], { stdout: 'pipe', stderr: 'pipe' })
+        const reply = (ok: boolean, extra: Record<string, unknown> = {}) =>
+          this.emit('update_result', s, { ref: m.id, ok, ...extra })
+        // Check-only (client protocol 7): report what origin/main has without pulling. Entering
+        // several chats queues several checks, so a second one inside five seconds is ignored.
+        if (m.body?.check === true) {
+          const now = Date.now()
+          if (now - this.lastUpdateCheck < 5_000) return
+          this.lastUpdateCheck = now
+          if (!existsSync(`${this.updateDir}/.git`)) {
+            return reply(false, { check: true, error: 'this perch is not a git checkout; update it manually' })
+          }
+          return void this.checkForUpdate().then((update) => {
+            if (!update) return reply(false, { check: true, error: 'update check failed' })
+            reply(true, { check: true, ...update })
+          })
+        }
+        if (Date.now() - Number(this.get('last_update') ?? 0) < 5 * 60_000) return reply(false, { error: 'already updated recently' })
+        if (!existsSync(`${this.updateDir}/.git`)) return reply(false, { error: 'this perch is not a git checkout; update it manually' })
+        const pull = this.gitSync(['pull', '--ff-only'])
         if (pull.exitCode !== 0) {
           const detail = (pull.stderr.toString().trim().split('\n').pop() ?? '').slice(0, 200)
-          return reply(false, detail || 'git pull failed')
+          return reply(false, { error: detail || 'git pull failed' })
         }
         this.set('last_update', String(Date.now()))
         reply(true)
         // This watcher still runs the old modules; restart into the pulled checkout. The result
         // above is already in the outbox, so the next watcher delivers it.
-        Bun.spawn([process.execPath, `${this.updateDir}/perch.ts`, 'restart'], {
-          detached: true, stdio: ['ignore', 'ignore', 'ignore'],
-        }).unref()
+        this.restart()
         return
       }
       case 'interrupt':

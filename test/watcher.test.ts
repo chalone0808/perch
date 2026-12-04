@@ -1041,6 +1041,112 @@ test('an update request is refused outside a git checkout', async () => {
   expect(String(result?.body.error)).toContain('not a git checkout')
 })
 
+// A fake checkout: `dir/.git` exists, and the remote has one commit the checkout lacks.
+const checkout = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-update-'))
+  mkdirSync(join(dir, '.git'))
+  return dir
+}
+const fakeRemote = (w: Watcher, calls: string[][], remote = 'bbbb2222') => {
+  w.git = async (args) => {
+    calls.push(args)
+    if (args[0] === 'fetch') return { code: 0, out: '' }
+    if (args[0] === 'rev-parse') return { code: 0, out: `${args[1] === 'HEAD' ? 'aaaa1111' : remote}\n` }
+    if (args[0] === 'merge-base') return { code: 0, out: '' }
+    return { code: 1, out: '' }
+  }
+}
+const noPull = (w: Watcher) => {
+  let pulls = 0
+  w.gitSync = () => {
+    pulls++
+    return { exitCode: 0, stderr: Buffer.from('') } as any
+  }
+  return () => pulls
+}
+const noRestart = (w: Watcher) => {
+  let restarts = 0
+  w.restart = () => { restarts++ }
+  return () => restarts
+}
+
+test('a check-only update reports the remote without pulling', async () => {
+  const { w } = typing()
+  w.updateDir = checkout()
+  const calls: string[][] = []
+  fakeRemote(w, calls)
+  const pulls = noPull(w)
+  const restarts = noRestart(w)
+  const id = crypto.randomUUID()
+  w.receive({ ...msg('update', { check: true }), id })
+  await Bun.sleep(20)
+  const result = out(w).find((m) => m.type === 'update_result')
+  expect(result?.body).toEqual({
+    ref: id, ok: true, check: true, available: true, latest: 'bbbb2222', checked: expect.any(Number),
+  })
+  expect(w.clientUpdate).toMatchObject({ available: true, latest: 'bbbb2222' })
+  expect(JSON.parse(w.get('client_update')!)).toMatchObject({ available: true, latest: 'bbbb2222' })
+  expect(w.get('last_update')).toBeUndefined()
+  expect(pulls()).toBe(0)
+  expect(restarts()).toBe(0)
+  expect(calls.map((c) => c[0])).toContain('fetch')
+})
+
+test('repeated update checks are throttled', async () => {
+  const { w } = typing()
+  w.updateDir = checkout()
+  const calls: string[][] = []
+  fakeRemote(w, calls)
+  w.receive(msg('update', { check: true }))
+  w.receive(msg('update', { check: true }))
+  await Bun.sleep(20)
+  expect(calls.filter((c) => c[0] === 'fetch')).toHaveLength(1)
+  expect(out(w).filter((m) => m.type === 'update_result')).toHaveLength(1)
+  // The throttle expires, so a later chat entry checks again.
+  w.lastUpdateCheck = Date.now() - 5_001
+  w.receive(msg('update', { check: true }))
+  await Bun.sleep(20)
+  expect(calls.filter((c) => c[0] === 'fetch')).toHaveLength(2)
+})
+
+test('a failed check replies with an error and keeps the last snapshot', async () => {
+  const { w } = typing()
+  w.updateDir = checkout()
+  w.git = async (args) => ({ code: args[0] === 'fetch' ? 1 : 0, out: '' })
+  w.receive(msg('update', { check: true }))
+  await Bun.sleep(20)
+  const result = out(w).find((m) => m.type === 'update_result')
+  expect(result?.body).toMatchObject({ ok: false, check: true })
+  expect(String(result?.body.error)).toContain('update check failed')
+  expect(w.clientUpdate).toBeNull()
+
+  w.updateDir = mkdtempSync(join(tmpdir(), 'perch-update-'))
+  w.lastUpdateCheck = 0
+  w.receive(msg('update', { check: true }))
+  await Bun.sleep(20)
+  const missing = out(w).filter((m) => m.type === 'update_result').pop()
+  expect(missing?.body).toMatchObject({ ok: false, check: true })
+  expect(String(missing?.body.error)).toContain('not a git checkout')
+})
+
+test('a real update still pulls and restarts', async () => {
+  const { w } = typing()
+  w.updateDir = checkout()
+  const pulls: string[][] = []
+  w.gitSync = (args) => {
+    pulls.push(args)
+    return { exitCode: 0, stderr: Buffer.from('') } as any
+  }
+  const restarts = noRestart(w)
+  w.receive(msg('update', {}))
+  const result = out(w).find((m) => m.type === 'update_result')
+  expect(result?.body).toMatchObject({ ok: true })
+  expect(result?.body.check).toBeUndefined()
+  expect(pulls).toEqual([['pull', '--ff-only']])
+  expect(w.get('last_update')).toBeTruthy()
+  expect(restarts()).toBe(1)
+})
+
 const menuScreen = (version: number, selected = '❯ one', open = true) => ({
   cols: 80,
   rows: 24,
