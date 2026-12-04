@@ -1014,7 +1014,8 @@ export class Watcher {
     const ids = rows.map((r) => r.id)
     const mark = (state: string) => this.db.run(`update inbox set state = ? where id in (${ids.map(() => '?').join()})`, [state, ...ids])
     mark('typing') // claim synchronously so a concurrent flush can't type them twice
-    const text = rows.map((r) => JSON.parse(r.body).text).join('\n\n')
+    const queued = rows.map((r) => ({ id: r.id, text: JSON.parse(r.body).text }))
+    const text = queued.map((r) => r.text).join('\n\n')
     const echo = { text, at: Date.now() } // before typing: the prompt hook can fire before type() returns
     this.typed.push(echo)
     if (this.typed.length > 20) this.typed.shift()
@@ -1033,6 +1034,14 @@ export class Watcher {
     if (path && !(await this.accepted(path, from, text))) {
       await this.type(session, ['\r'])
       if (!(await this.accepted(path, from, text))) return fail('not taken')
+    }
+    // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the prompt
+    // up from here. The source inbox id lets the sending phone drop the echo of its own bubble.
+    const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as { cwd: string | null } | null)?.cwd ?? null
+    for (const r of queued) {
+      if (typeof r.text === 'string' && r.text) {
+        this.emit('user_prompt', session, { cwd, text: r.text, phone_msg_id: r.id })
+      }
     }
     mark('delivered')
     this.emit('delivered', session, { ids })

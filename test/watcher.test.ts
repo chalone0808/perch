@@ -132,13 +132,66 @@ test('phone text cannot escape the paste to press keys', async () => {
 
 test('laptop prompts are reported; the echo of a phone-typed prompt is not', async () => {
   const { w } = typing()
-  w.receive(msg('prompt', { text: 'from phone' }))
+  const phone = msg('prompt', { text: 'from phone' })
+  w.receive(phone)
   await settle()
+  // flush reports the phone prompt up itself, tagged with the down id it came from
+  const prompts = out(w).filter((m) => m.type === 'user_prompt')
+  expect(prompts.map((m) => m.body)).toEqual([{ cwd: '/x', text: 'from phone', phone_msg_id: phone.id }])
+
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' }) // UserPromptSubmit echo
-  expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual([])
+  expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual(prompts)
 
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'typed at the laptop' })
-  expect(out(w).find((m) => m.type === 'user_prompt').body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
+  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1).body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
+})
+
+test('a phone prompt Claude Code takes is echoed up with its source id', async () => {
+  const { w } = recording(() => true)
+  const m = msg('prompt', { text: 'check the logs' })
+  w.receive(m)
+  await Bun.sleep(50)
+  const prompts = out(w).filter((x) => x.type === 'user_prompt')
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0].body).toEqual({ cwd: '/x', text: 'check the logs', phone_msg_id: m.id })
+  expect(prompts[0].notify).toBeUndefined() // the relay does not push prompts
+  expect(out(w).map((x) => x.type)).toContain('delivered')
+})
+
+test('a phone prompt that is not taken is not echoed up', async () => {
+  const lost = recording(() => false)
+  lost.w.receive(msg('prompt', { text: 'into the void' }))
+  await Bun.sleep(400)
+  expect(out(lost.w).filter((m) => m.type === 'user_prompt')).toEqual([])
+  expect(out(lost.w).find((m) => m.type === 'delivery_failed').body.error).toBe('not taken')
+
+  const gone = typing() // its terminal socket is already gone
+  gone.w.end('s1', 'ended')
+  gone.w.receive(msg('prompt', { text: 'after the end' }))
+  await settle()
+  expect(out(gone.w).filter((m) => m.type === 'user_prompt')).toEqual([])
+  expect(out(gone.w).find((m) => m.type === 'delivery_failed').body.error).toBe('session ended')
+})
+
+test('a batch of queued prompts is echoed once per prompt, in order', async () => {
+  const { w, sent } = recording(() => true)
+  w.receive(msg('presence', { away: false }, null as any)) // hold the queue
+  const one = msg('prompt', { text: 'one' })
+  const two = msg('prompt', { text: 'two' })
+  w.receive(one)
+  w.receive(two)
+  await settle()
+  expect(sent).toEqual([])
+  expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual([])
+
+  w.receive(msg('presence', { away: true }, null as any)) // one flush takes both
+  await Bun.sleep(50)
+  expect(sent).toEqual([PASTE('one\n\ntwo'), '\r'])
+  expect(out(w).filter((m) => m.type === 'user_prompt').map((m) => m.body)).toEqual([
+    { cwd: '/x', text: 'one', phone_msg_id: one.id },
+    { cwd: '/x', text: 'two', phone_msg_id: two.id },
+  ])
+  expect(out(w).filter((m) => m.type === 'delivered')).toHaveLength(1)
 })
 
 test('background task notifications are notes, not laptop prompts', () => {
