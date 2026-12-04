@@ -1103,10 +1103,16 @@ export class Watcher {
     }
     // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the prompt
     // up from here. The source inbox id lets the sending phone drop the echo of its own bubble.
-    const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as { cwd: string | null } | null)?.cwd ?? null
-    for (const r of queued) {
-      if (typeof r.text === 'string' && r.text) {
-        this.emit('user_prompt', session, { cwd, text: r.text, phone_msg_id: r.id })
+    // Only phones that advertise that dedupe get the echo: an older app would render it as a
+    // second "typed at the computer" bubble, and nobody can open the seal if no phone can dedupe.
+    const capable = (this.phones() ?? []).filter((p) => p.phone_echo === 1 || p.phone_echo === true)
+    if (capable.length) {
+      const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as { cwd: string | null } | null)?.cwd ?? null
+      const to = capable.map((p) => p.pubkey)
+      for (const r of queued) {
+        if (typeof r.text === 'string' && r.text) {
+          this.emit('user_prompt', session, { cwd, text: r.text, phone_msg_id: r.id }, false, to)
+        }
       }
     }
     mark('delivered')
@@ -1190,7 +1196,7 @@ export class Watcher {
     return recipients.length && recipients.every((k) => phones.find((p) => p.pubkey === k)?.e2e === 2) ? 2 : 1
   }
 
-  phones(): { name: string; pubkey: string; e2e?: number }[] | null {
+  phones(): { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean }[] | null {
     const v = this.get('phones')
     return v ? JSON.parse(v) : null
   }
@@ -1237,11 +1243,12 @@ export class Watcher {
           acked, inbox, cursor, phones: listed, cursor_token: nextToken,
           device_id: nextDeviceId, relay_protocol: nextRelayProtocol,
         } = (await res.json()) as {
-          acked: string[]; inbox: Msg[]; cursor: number; phones?: { name: string; pubkey: string | null; e2e?: number }[]
+          acked: string[]; inbox: Msg[]; cursor: number
+          phones?: { name: string; pubkey: string | null; e2e?: number; phone_echo?: number | boolean }[]
           cursor_token?: string; device_id?: string; relay_protocol?: number
         }
         for (const id of acked) this.db.run('delete from outbox where id = ?', [id])
-        const now = (listed ?? []).filter((p): p is { name: string; pubkey: string; e2e?: number } => !!p.pubkey)
+        const now = (listed ?? []).filter((p): p is { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean } => !!p.pubkey)
         const added = phones === null ? [] : now.filter((p) => !phones.some((q) => q.pubkey === p.pubkey))
         for (const p of added) {
           console.error(new Date().toISOString(), `phone "${p.name}" key ${fingerprint(p.pubkey)}; sending live snapshot`)

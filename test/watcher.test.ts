@@ -23,6 +23,10 @@ const typing = ({ away = true } = {}) => {
   return { w, sent }
 }
 const PASTE = (t: string) => `\x1b[200~${t}\x1b[201~`
+// Phone keys for echo gating; only their names matter here.
+const KEY_A = 'A'.repeat(43), KEY_B = 'B'.repeat(43), KEY_C = 'C'.repeat(43)
+const setPhones = (w: Watcher, phones: { name: string; pubkey: string; phone_echo?: number | boolean }[]) =>
+  w.set('phones', JSON.stringify(phones))
 
 test('version and protocol are reported locally and in sync', async () => {
   const w = new Watcher(':memory:', { home: HOME })
@@ -132,40 +136,74 @@ test('phone text cannot escape the paste to press keys', async () => {
 
 test('laptop prompts are reported; the echo of a phone-typed prompt is not', async () => {
   const { w } = typing()
+  setPhones(w, [{ name: 'native', pubkey: KEY_A, phone_echo: 1 }])
   const phone = msg('prompt', { text: 'from phone' })
   w.receive(phone)
   await settle()
   // flush reports the phone prompt up itself, tagged with the down id it came from
   const prompts = out(w).filter((m) => m.type === 'user_prompt')
   expect(prompts.map((m) => m.body)).toEqual([{ cwd: '/x', text: 'from phone', phone_msg_id: phone.id }])
+  expect(prompts.map((m) => m.to)).toEqual([[KEY_A]]) // only phones that can dedupe it
 
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' }) // UserPromptSubmit echo
   expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual(prompts)
 
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'typed at the laptop' })
-  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1).body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
+  const laptop = out(w).filter((m) => m.type === 'user_prompt').at(-1)
+  expect(laptop.body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
+  expect(laptop.to).toBeUndefined() // a laptop-typed prompt still goes to every phone
 })
 
 test('a phone prompt Claude Code takes is echoed up with its source id', async () => {
   const { w } = recording(() => true)
+  setPhones(w, [{ name: 'native', pubkey: KEY_A, phone_echo: 1 }])
   const m = msg('prompt', { text: 'check the logs' })
   w.receive(m)
   await Bun.sleep(50)
   const prompts = out(w).filter((x) => x.type === 'user_prompt')
   expect(prompts).toHaveLength(1)
   expect(prompts[0].body).toEqual({ cwd: '/x', text: 'check the logs', phone_msg_id: m.id })
+  expect(prompts[0].to).toEqual([KEY_A])
   expect(prompts[0].notify).toBeUndefined() // the relay does not push prompts
   expect(out(w).map((x) => x.type)).toContain('delivered')
 })
 
+test('the prompt echo is sealed for exactly the phones that advertise the dedupe', async () => {
+  const { w } = recording(() => true)
+  setPhones(w, [
+    { name: 'native', pubkey: KEY_A, phone_echo: 1 },
+    { name: 'boolean', pubkey: KEY_C, phone_echo: true },
+    { name: 'frozen', pubkey: KEY_B }, // the old app never advertises; no 0 and no true
+  ])
+  const m = msg('prompt', { text: 'check the logs' })
+  w.receive(m)
+  await Bun.sleep(50)
+  const prompt = out(w).find((x) => x.type === 'user_prompt')!
+  expect(prompt.to).toEqual([KEY_A, KEY_C])
+  expect(prompt.body).toEqual({ cwd: '/x', text: 'check the logs', phone_msg_id: m.id })
+  expect(out(w).map((x) => x.type)).toContain('delivered')
+})
+
+test('with no phone able to dedupe it, the echo is skipped but the prompt is delivered', async () => {
+  const { w } = recording(() => true)
+  setPhones(w, [{ name: 'frozen', pubkey: KEY_B }])
+  const m = msg('prompt', { text: 'check the logs' })
+  w.receive(m)
+  await Bun.sleep(50)
+  expect(out(w).filter((x) => x.type === 'user_prompt')).toEqual([])
+  expect(out(w).find((x) => x.type === 'delivered').body.ids).toEqual([m.id])
+})
+
 test('a phone prompt that is not taken is not echoed up', async () => {
   const lost = recording(() => false)
+  setPhones(lost.w, [{ name: 'native', pubkey: KEY_A, phone_echo: 1 }])
   lost.w.receive(msg('prompt', { text: 'into the void' }))
   await Bun.sleep(400)
   expect(out(lost.w).filter((m) => m.type === 'user_prompt')).toEqual([])
   expect(out(lost.w).find((m) => m.type === 'delivery_failed').body.error).toBe('not taken')
 
   const gone = typing() // its terminal socket is already gone
+  setPhones(gone.w, [{ name: 'native', pubkey: KEY_A, phone_echo: 1 }])
   gone.w.end('s1', 'ended')
   gone.w.receive(msg('prompt', { text: 'after the end' }))
   await settle()
@@ -175,6 +213,7 @@ test('a phone prompt that is not taken is not echoed up', async () => {
 
 test('a batch of queued prompts is echoed once per prompt, in order', async () => {
   const { w, sent } = recording(() => true)
+  setPhones(w, [{ name: 'native', pubkey: KEY_A, phone_echo: 1 }])
   w.receive(msg('presence', { away: false }, null as any)) // hold the queue
   const one = msg('prompt', { text: 'one' })
   const two = msg('prompt', { text: 'two' })
@@ -187,10 +226,12 @@ test('a batch of queued prompts is echoed once per prompt, in order', async () =
   w.receive(msg('presence', { away: true }, null as any)) // one flush takes both
   await Bun.sleep(50)
   expect(sent).toEqual([PASTE('one\n\ntwo'), '\r'])
-  expect(out(w).filter((m) => m.type === 'user_prompt').map((m) => m.body)).toEqual([
+  const prompts = out(w).filter((m) => m.type === 'user_prompt')
+  expect(prompts.map((m) => m.body)).toEqual([
     { cwd: '/x', text: 'one', phone_msg_id: one.id },
     { cwd: '/x', text: 'two', phone_msg_id: two.id },
   ])
+  expect(prompts.map((m) => m.to)).toEqual([[KEY_A], [KEY_A]])
   expect(out(w).filter((m) => m.type === 'delivered')).toHaveLength(1)
 })
 
