@@ -390,6 +390,8 @@ test('text between tool calls pushes while away and stays quiet at home', async 
     w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Read', tool_input: {}, transcript: t })
     const reply = out(w).find((m) => m.type === 'agent_reply' && m.body.text === 'Still working.')
     expect(reply?.body).toEqual({ text: 'Still working.', partial: true })
+    // The relay cannot see the sealed body; the envelope carries the flag its push filter uses.
+    expect(reply?.partial).toBe(true)
     expect(reply?.notify).toBe(away ? true : undefined)
   }
 })

@@ -22,6 +22,9 @@ export type Msg = {
   to?: string[]
   /// Replayed live state for a newly paired phone; it must not raise a notification.
   snapshot?: boolean
+  /// Set on an agent_reply written between tool calls. The relay can silence just those pushes
+  /// per phone; the body's own `partial` flag is sealed and invisible to it.
+  partial?: boolean
 }
 type Decision = { behavior: 'allow' | 'deny'; message?: string; updatedInput?: unknown; updatedPermissions?: unknown[] }
 
@@ -411,12 +414,13 @@ export class Watcher {
     this.db.run('insert or replace into kv values (?, ?)', [k, v])
   }
 
-  emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false) {
+  emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false) {
     const m: Msg = {
       id: randomUUID(), type, session_id, body, ts: new Date().toISOString(),
       ...(notify ? { notify: true } : {}),
       ...(to?.length ? { to } : {}),
       ...(snapshot ? { snapshot: true } : {}),
+      ...(partial ? { partial: true } : {}),
     }
     this.db.run('insert into outbox (id, json) values (?, ?)', [m.id, JSON.stringify(m)])
     this.onOutbox()
@@ -481,7 +485,7 @@ export class Watcher {
       const i = r.sent.indexOf(text)
       if (i >= 0) { r.sent.splice(i, 1); continue }
       if (text === final && !seen) { seen = true; continue }
-      this.emit('agent_reply', session_id, { text, partial: true }, this.away)
+      this.emit('agent_reply', session_id, { text, partial: true }, this.away, undefined, false, true)
     }
     if (final && !seen) { r.sent.push(final); if (r.sent.length > 10) r.sent.shift() }
   }
