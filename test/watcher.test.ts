@@ -988,7 +988,7 @@ test('a terminal answer closes the phone card as answered and resumes typing', a
 
   // Claude Code applied the answer typed in the terminal. Its orphaned PermissionRequest hook
   // still polls, but the tool completing settles the card and frees the queue.
-  w.answeredAtLaptop({ session_id: 's1', tool_name: 'AskUserQuestion' })
+  w.answeredAtLaptop({ session_id: 's1', tool_name: 'AskUserQuestion', keys: '/tmp/k.sock' })
   expect(await waiting).toMatchObject({ request_id: 'req-8', status: 'expired' })
   expect(out(w).find((m) => m.type === 'request_expired')?.body)
     .toEqual({ request_id: 'req-8', answered: true, tool_name: 'AskUserQuestion' })

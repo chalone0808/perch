@@ -602,8 +602,11 @@ export class Watcher {
   // hook (and its pending row) lives on, keeping the phone card open, refusing late taps as if
   // they mattered, and holding queued prompts. The tool completing proves the terminal answered,
   // so close the row here, tell the phone it was answered at the laptop, and resume typing.
-  answeredAtLaptop({ session_id, tool_name }: { session_id?: string; tool_name?: string }) {
+  answeredAtLaptop({ session_id, tool_name, keys }: {
+    session_id?: string; tool_name?: string; keys?: string | null
+  }) {
     if (!session_id) return
+    this.claim(session_id, keys ?? null)
     const rows = this.db.query(
       'select id from pending_perms where session_id = ? and decision is null and expired = 0',
     ).all(session_id) as { id: string }[]
