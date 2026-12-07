@@ -217,14 +217,14 @@ test('pairing success, baseline + snapshot ordering, version/info/unpair, and re
   expect(sync2Body.acked).toEqual([downMsg.id])
   expect(w.away).toBe(true)
 
-  // POST /v1/unpair with wrong token -> 401; with real token -> 200 and revokes phone
-  expect((await handle(new Request('http://laptop/v1/unpair', {
-    method: 'POST', headers: { authorization: 'Bearer wrong' },
-  }), '192.168.1.2')).status).toBe(401)
+  // POST /v1/unpair uses the same HMAC proof as sync: an unknown key is rejected, the paired
+  // phone's signed request revokes it, and a later sync is unauthorized.
+  const stranger = mk()
+  const wrongUnpair = signedReq('/v1/unpair', {}, stranger, machine, { nowMs: clock })
+  expect((await handle(wrongUnpair.req, '192.168.1.2')).status).toBe(401)
 
-  expect((await handle(new Request('http://laptop/v1/unpair', {
-    method: 'POST', headers: { authorization: `Bearer ${opened.token}` },
-  }), '192.168.1.2')).status).toBe(200)
+  const unpair = signedReq('/v1/unpair', {}, phone, machine, { nowMs: clock })
+  expect((await handle(unpair.req, '192.168.1.2')).status).toBe(200)
 
   expect(w.localPhones()).toHaveLength(0)
   // Subsequent sync is unauthorized

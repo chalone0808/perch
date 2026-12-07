@@ -1331,11 +1331,24 @@ export class Watcher {
     const hash = sha256Hex(token)
     const row = this.db.query('select pubkey from paired_phones where token_hash = ? and revoked = 0').get(hash) as { pubkey: string } | null
     if (!row) return false
-    this.db.run('update paired_phones set revoked = 1 where pubkey = ?', [row.pubkey])
-    this.db.run('delete from phone_cursors where pubkey = ?', [row.pubkey])
+    this.revoke(row.pubkey)
+    return true
+  }
+
+  /// Revokes a locally paired phone by its identity. The HMAC-authenticated direct unpair route
+  /// uses this so no bearer token ever travels over the plain-HTTP LAN link.
+  revokeByPubkey(pubkey: string): boolean {
+    const row = this.db.query('select pubkey from paired_phones where pubkey = ? and revoked = 0').get(pubkey) as { pubkey: string } | null
+    if (!row) return false
+    this.revoke(row.pubkey)
+    return true
+  }
+
+  private revoke(pubkey: string) {
+    this.db.run('update paired_phones set revoked = 1 where pubkey = ?', [pubkey])
+    this.db.run('delete from phone_cursors where pubkey = ?', [pubkey])
     for (const wake of [...this.directWaiters]) wake()
     this.pruneOutbox()
-    return true
   }
 
   pruneOutbox(nowMs = Date.now()) {
@@ -1622,9 +1635,30 @@ export function directHandler(
     }
 
     if (req.method === 'POST' && path === '/v1/unpair') {
-      const authHeader = req.headers.get('authorization') ?? ''
-      const m = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
-      if (!m || !w.revokeByToken(m[1]!)) return Response.json({ error: 'unauthorized' }, { status: 401 })
+      // Revocation is authenticated with the same proof as sync and pairing: the phone proves
+      // possession of its key, and only a locally paired phone may unpair itself. No bearer
+      // token is sent over the plain-HTTP LAN link.
+      const phone = req.headers.get('x-perch-phone') ?? ''
+      const ts = req.headers.get('x-perch-ts') ?? ''
+      const nonce = req.headers.get('x-perch-nonce') ?? ''
+      const auth = req.headers.get('x-perch-auth') ?? ''
+      const stamp = Number(ts)
+      if (!isPub(phone) || !/^\d+$/.test(ts) || !nonce || nonce.length > 64 || Math.abs(now - stamp) > 60)
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+      if (!w.localPhones().some((p) => p.pubkey === phone))
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      const raw = await req.text()
+      if (raw.length > 4096) return Response.json({ error: 'too large' }, { status: 413 })
+      const key = opts.keys.directKey(phone)
+      if (!sameProof(auth, directRequestProof(key, 'POST', path, ts, nonce, raw)))
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      const id = `${phone}\n${nonce}`
+      if ((seen.get(id) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
+      recordNonce(id, now)
+
+      if (!w.revokeByPubkey(phone)) return Response.json({ error: 'unauthorized' }, { status: 401 })
       return Response.json({ ok: true })
     }
 
