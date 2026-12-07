@@ -154,3 +154,75 @@ export function sameProof(a: string, b: string): boolean {
   const x = Buffer.from(a), y = Buffer.from(b)
   return x.length === y.length && timingSafeEqual(x, y)
 }
+
+export function sha256Hex(s: string): string {
+  return createHash('sha256').update(s, 'utf8').digest('hex')
+}
+
+export function directSeal(key: Buffer, plaintext: string, aad?: string): string {
+  const nonce = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, nonce)
+  if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'))
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+  return Buffer.concat([nonce, ct, cipher.getAuthTag()]).toString('base64url')
+}
+
+export function directOpen(key: Buffer, encoded: string, aad?: string): string | null {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null
+  try {
+    const raw = Buffer.from(encoded, 'base64url')
+    if (raw.length < 28) return null
+    const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12))
+    if (aad) decipher.setAAD(Buffer.from(aad, 'utf8'))
+    decipher.setAuthTag(raw.subarray(raw.length - 16))
+    return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString('utf8')
+  } catch {
+    return null
+  }
+}
+
+export const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+export function pairCodeChecksum(pubkey: string): string {
+  const digest = createHash('sha256')
+    .update(Buffer.concat([Buffer.from(pubkey, 'base64url'), Buffer.from('perch-pair-v1', 'utf8')]))
+    .digest()
+  const b0 = digest[0]!, b1 = digest[1]!, b2 = digest[2]!, b3 = digest[3]!
+  const indices = [
+    (b0 >> 3) & 0x1f,
+    ((b0 & 0x07) << 2) | ((b1 >> 6) & 0x03),
+    (b1 >> 1) & 0x1f,
+    ((b1 & 0x01) << 4) | ((b2 >> 4) & 0x0f),
+    ((b2 & 0x0f) << 1) | ((b3 >> 7) & 0x01),
+  ]
+  return indices.map((i) => CROCKFORD_ALPHABET[i]).join('')
+}
+
+export function normalizePairCode(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw
+    .replace(/[\s-]+/g, '')
+    .toUpperCase()
+    .replace(/[IL]/g, '1')
+    .replace(/O/g, '0')
+  if (clean.length !== 13) return null
+  for (let i = 0; i < 13; i++) {
+    if (!CROCKFORD_ALPHABET.includes(clean[i]!)) return null
+  }
+  return `${clean.slice(0, 5)}-${clean.slice(5)}`
+}
+
+export function generatePairCode(pubkey: string): string {
+  const r = randomBytes(5)
+  const indices = [
+    (r[0]! >> 3) & 0x1f,
+    ((r[0]! & 0x07) << 2) | ((r[1]! >> 6) & 0x03),
+    (r[1]! >> 1) & 0x1f,
+    ((r[1]! & 0x01) << 4) | ((r[2]! >> 4) & 0x0f),
+    ((r[2]! & 0x0f) << 1) | ((r[3]! >> 7) & 0x01),
+    (r[3]! >> 2) & 0x1f,
+    ((r[3]! & 0x03) << 3) | ((r[4]! >> 5) & 0x07),
+    r[4]! & 0x1f,
+  ]
+  return `${pairCodeChecksum(pubkey)}-${indices.map((i) => CROCKFORD_ALPHABET[i]).join('')}`
+}

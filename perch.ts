@@ -6,14 +6,15 @@
 // perch restart                reload the watcher after updating perch (agents keep running)
 // perch status                 sessions, queues, presence
 // perch version                client and relay versions
-// perch direct on|off|status   turn the direct phone endpoint on or off, or show its state
+// perch direct pair|devices|revoke|on|off|status  local direct mode pairing and management
 // perch away | home            presence: away = approvals go to the phone
 // perch send <session> <text>  inject a phone message locally (testing without a server)
 import { mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, openSync, existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
-import { HOME, SOCK, resetCursor } from './watcher'
+import { HOME, SOCK, resetCursor, clearRelayKv, hasLocalPhones, readLocalConfig } from './watcher'
 import { Keys, fingerprint } from './e2e'
+import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
 import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
@@ -211,11 +212,16 @@ switch (cmd) {
       console.error('unpair failed:', out.error ?? `HTTP ${res.status}`)
       process.exit(1)
     }
+    const keepLocal = readLocalConfig(HOME)?.enabled === true || hasLocalPhones(`${HOME}/perch.db`)
     await stopWatcher()
     rmSync(`${HOME}/config.json`, { force: true })
+    if (keepLocal) {
+      clearRelayKv(`${HOME}/perch.db`)
+      await startWatcher()
+    }
     console.log(alreadyGone
       ? 'this computer was already unpaired; local config removed'
-      : `unpaired "${cfg.machine ?? hostname()}"; keys and local history stay on this computer`)
+      : `unpaired "${cfg.machine ?? hostname()}"; keys and local history stay on this computer${keepLocal ? ' (local direct mode still running)' : ''}`)
     break
   }
   case 'send':
@@ -226,22 +232,88 @@ switch (cmd) {
   case 'direct': {
     const sub = args[0]
     const cfg = readConfig()
+    const localCfg = readLocalConfig(HOME)
     if (sub === 'status') {
       const status = await callOrNull('/status')
-      console.log(JSON.stringify({ configured: cfg ? cfg.direct !== false : false, running: status?.direct ?? null }, null, 2))
+      const configured = localCfg?.enabled === true || (cfg ? cfg.direct !== false : false) || hasLocalPhones(`${HOME}/perch.db`)
+      console.log(JSON.stringify({ configured, local_enabled: localCfg?.enabled ?? null, running: status?.direct ?? null }, null, 2))
       break
     }
-    if (sub !== 'on' && sub !== 'off') { console.error('usage: perch direct on|off|status'); process.exit(1) }
-    if (!cfg) { console.error('not paired yet'); process.exit(1) }
-    cfg.direct = sub === 'on'
-    writeFileSync(`${HOME}/config.json`, JSON.stringify(cfg, null, 2), { mode: 0o600 })
-    const status = await callOrNull('/direct', { enabled: cfg.direct })
-    console.log(`direct ${sub}${status ? '' : ' (saved; applies when the watcher starts)'}`)
-    break
+    if (sub === 'on' || sub === 'off') {
+      const enabled = sub === 'on'
+      mkdirSync(HOME, { recursive: true, mode: 0o700 })
+      writeFileSync(`${HOME}/local.json`, JSON.stringify({ enabled }, null, 2), { mode: 0o600 })
+      if (cfg) {
+        cfg.direct = enabled
+        writeFileSync(`${HOME}/config.json`, JSON.stringify(cfg, null, 2), { mode: 0o600 })
+      }
+      const status = await callOrNull('/direct', { enabled })
+      console.log(`direct ${sub}${status ? '' : ' (saved; applies when the watcher starts)'}`)
+      break
+    }
+    if (sub === 'pair') {
+      if (!(await ensureWatcher())) process.exit(1)
+      const res = await fetch('http://perch/direct/pair-code', { unix: SOCK, method: 'POST', body: '{}' })
+      const out = (await res.json()) as any
+      if (!res.ok) { console.error('pair failed:', out.error ?? `HTTP ${res.status}`); process.exit(1) }
+      console.log(renderQRTerminal(encodeQR(out.qr_url)))
+      console.log('')
+      console.log(`Computer:    ${out.name}`)
+      console.log(`Code:        ${out.code}  (expires in 10 minutes, single-use)`)
+      console.log(`Fingerprint: ${out.fingerprint}`)
+      console.log(`Address:     ${(out.hosts as string[]).map((h) => `${h}:${out.port}`).join(', ') || `port ${out.port}`}`)
+      break
+    }
+    if (sub === 'devices') {
+      const out = (await call('/direct/devices')) as { devices: { name: string; pubkey: string; fingerprint: string; created: number; last_seen: number | null }[] }
+      if (!out.devices.length) {
+        console.log('no locally paired devices')
+      } else {
+        for (const d of out.devices) {
+          const seen = d.last_seen ? new Date(d.last_seen).toISOString() : 'never'
+          console.log(`${d.name}\t${d.fingerprint}\tlast seen ${seen}`)
+        }
+      }
+      break
+    }
+    if (sub === 'revoke') {
+      const target = args.slice(1).join(' ').trim()
+      if (!target) { console.error('usage: perch direct revoke <name|fingerprint>'); process.exit(1) }
+      const out = (await call('/direct/revoke', { target })) as { revoked: { name: string; fingerprint: string }[] }
+      if (!out.revoked?.length) {
+        console.error(`no locally paired device matching "${target}"`)
+        process.exit(1)
+      }
+      for (const d of out.revoked) console.log(`revoked "${d.name}" (${d.fingerprint})`)
+      break
+    }
+    console.error('usage: perch direct pair | devices | revoke <name|fingerprint> | on | off | status')
+    process.exit(1)
   }
   default:
-    console.error('usage: perch claude [args] | pair <server> <code> | unpair | direct on|off|status | update | restart | status | version | away | home | send <session> <text>')
+    console.error('usage: perch claude [args] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | status | version | away | home | send <session> <text>')
     process.exit(1)
+}
+
+async function startWatcher(): Promise<boolean> {
+  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  const log = openSync(`${HOME}/watcher.log`, 'a')
+  spawn(process.execPath, [new URL('./watcher.ts', import.meta.url).pathname], {
+    detached: true, stdio: ['ignore', log, log],
+  }).unref()
+  for (let i = 0; i < 50; i++) {
+    await Bun.sleep(100)
+    try {
+      if ((await fetch('http://perch/status', { unix: SOCK })).ok) return true
+    } catch {}
+  }
+  console.error(`watcher did not start; see ${HOME}/watcher.log`)
+  return false
+}
+
+async function ensureWatcher(): Promise<boolean> {
+  if (await callOrNull('/status')) return true
+  return await startWatcher()
 }
 
 async function restartWatcher({ resetCursorStore = false } = {}) {
@@ -254,18 +326,8 @@ async function restartWatcher({ resetCursorStore = false } = {}) {
   }
   await stopWatcher()
   if (resetCursorStore) resetCursor()
-  const log = openSync(`${HOME}/watcher.log`, 'a')
-  spawn(process.execPath, [new URL('./watcher.ts', import.meta.url).pathname], {
-    detached: true, stdio: ['ignore', log, log],
-  }).unref()
-  let up = false
-  for (let i = 0; i < 50; i++) {
-    await Bun.sleep(100)
-    try {
-      if ((await fetch('http://perch/status', { unix: SOCK })).ok) { up = true; break }
-    } catch {}
-  }
-  console.log(up ? 'watcher restarted' : `watcher did not start; see ${HOME}/watcher.log`)
+  const up = await startWatcher()
+  if (up) console.log('watcher restarted')
   return up
 }
 

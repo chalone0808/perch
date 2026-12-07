@@ -5,8 +5,14 @@ import { Database } from 'bun:sqlite'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, unlinkSync, chmodSync, existsSync, rmSync, statSync, fstatSync, openSync, readSync, closeSync } from 'node:fs'
 import { hostname, homedir, networkInterfaces } from 'node:os'
 import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { Keys, E2E_VERSION, fingerprint, isPub, directRequestProof, directResponseProof, sameProof, type Version } from './e2e'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { spawn, type ChildProcess } from 'node:child_process'
+import {
+  Keys, E2E_VERSION, fingerprint, isPub,
+  directRequestProof, directResponseProof, sameProof,
+  directSeal, directOpen, sha256Hex, normalizePairCode, generatePairCode,
+  type Version,
+} from './e2e'
 import { relayFetch } from './net'
 import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
@@ -303,6 +309,30 @@ export function resetCursor() {
   } finally { db.close() }
 }
 
+/// Remove only relay-scoped kv keys, keeping local paired phones, cursors, and direct_id intact.
+export function clearRelayKv(dbPath = `${HOME}/perch.db`) {
+  if (!existsSync(dbPath)) return
+  const db = new Database(dbPath)
+  try {
+    db.run('create table if not exists kv (k text primary key, v text)')
+    db.run("delete from kv where k in ('phones', 'cursor', 'cursor_token', 'device_id')")
+  } finally { db.close() }
+}
+
+/// True if perch.db has at least one non-revoked locally paired phone.
+export function hasLocalPhones(dbPath = `${HOME}/perch.db`): boolean {
+  if (!existsSync(dbPath)) return false
+  const db = new Database(dbPath)
+  try {
+    const table = db.query("select 1 from sqlite_master where type = 'table' and name = 'paired_phones'").get()
+    if (!table) return false
+    const row = db.query('select 1 from paired_phones where revoked = 0 limit 1').get()
+    return !!row
+  } catch {
+    return false
+  } finally { db.close() }
+}
+
 export class Watcher {
   db: Database
   // sessions where a permission dialog may be open in the terminal with no phone request behind it
@@ -374,6 +404,10 @@ export class Watcher {
   machine?: string
   // The relay's per-pairing identity; routing and direct filtering use it, the name stays a label.
   machineId?: string
+  // Stable local identity for direct mode, persisted in kv('direct_id').
+  directId: string
+  // Whether a relay config is active. Defaults to true so unit tests without bootLocal keep relay behavior.
+  hasRelayConfig: boolean
   // The laptop's own check for a newer client, reported to phones; null until checked.
   clientUpdate: { available: boolean; latest: string | null; checked: number } | null = null
   // A phone entering several chats at once must not run git for each one.
@@ -412,19 +446,48 @@ export class Watcher {
   // ponytail: in memory; after a watcher restart, reading resumes from the end of the transcript
   read = new Map<string, { path: string; offset: number; sent: string[] }>()
 
-  constructor(path: string, opts: { home?: string } = {}) {
+  constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
     this.home = opts.home ?? process.env.HOME ?? homedir()
+    this.hasRelayConfig = opts.hasRelayConfig ?? true
     this.db.exec(`
-      create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text);
+      create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
       create table if not exists sessions (id text primary key, cwd text, keys text, updated text);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
         decision text, decided_at integer, expired integer not null default 0);
-      create table if not exists kv (k text primary key, v text);`)
+      create table if not exists kv (k text primary key, v text);
+      create table if not exists paired_phones (
+        pubkey text primary key, name text not null,
+        e2e integer not null default 2, phone_echo integer not null default 1,
+        token_hash text not null, created integer not null, last_seen integer,
+        baseline integer not null default 0, revoked integer not null default 0);
+      create table if not exists phone_cursors (
+        pubkey text primary key, cursor integer not null default 0);
+      create table if not exists pair_codes (
+        code_hash text primary key, expires integer not null, created integer not null,
+        used integer not null default 0, attempts integer not null default 0);`)
+    // Migrate existing outbox tables that predate relay_acked / created.
+    const cols = new Set(
+      (this.db.query('pragma table_info(outbox)').all() as { name: string }[]).map((c) => c.name),
+    )
+    if (!cols.has('relay_acked')) this.db.run('alter table outbox add column relay_acked integer not null default 0')
+    if (!cols.has('created')) this.db.run('alter table outbox add column created integer not null default 0')
+    this.db.run('update outbox set created = ? where created = 0', [Date.now()])
+
+    let directId = this.get('direct_id')
+    if (!directId) {
+      directId = `dev_local_${randomBytes(8).toString('hex')}`
+      this.set('direct_id', directId)
+    }
+    this.directId = directId
     this.away = this.get('away') === '1'
+  }
+
+  routingId(): string {
+    return this.machineId ?? this.directId
   }
 
   get(k: string) {
@@ -435,6 +498,7 @@ export class Watcher {
   }
 
   emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false) {
+    if (!this.hasRelayConfig && this.localPhones().length === 0) return
     const m: Msg = {
       id: randomUUID(), type, session_id, body, ts: new Date().toISOString(),
       ...(notify ? { notify: true } : {}),
@@ -442,18 +506,19 @@ export class Watcher {
       ...(snapshot ? { snapshot: true } : {}),
       ...(partial ? { partial: true } : {}),
     }
-    this.db.run('insert into outbox (id, json) values (?, ?)', [m.id, JSON.stringify(m)])
+    this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)', [m.id, JSON.stringify(m), Date.now()])
     this.onOutbox()
     for (const wake of [...this.directWaiters]) wake()
   }
 
   // The phone's live turn indicator is fed from here: the same set that gates typing also says
-  // whether Claude is actually working. Emit only when the state flips and the relay understands it.
+  // whether Claude is actually working. Emit only when the state flips and the relay understands it
+  // (or when serving local phones with no relay configured).
   setActive(session_id: string, active: boolean) {
     const was = this.active.has(session_id)
     if (active) this.active.add(session_id)
     else this.active.delete(session_id)
-    if (was !== active && this.relayProtocol >= 4) {
+    if (was !== active && (this.relayProtocol >= 4 || (!this.hasRelayConfig && this.localPhones().length > 0))) {
       this.emit('turn', session_id, { working: active })
     }
   }
@@ -479,7 +544,7 @@ export class Watcher {
     const live = this.db.query(`select id, cwd from sessions where keys is not null order by updated desc`)
       .all() as { id: string; cwd: string }[]
     for (const s of live) {
-      this.emit('session_start', s.id, { cwd: s.cwd, machine: hostname() }, false, to, true)
+      this.emit('session_start', s.id, { cwd: s.cwd, machine: this.machine ?? hostname() }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
     for (const [request_id, p] of this.perms) {
@@ -533,7 +598,7 @@ export class Watcher {
       this.texts(session_id, transcript)
     }
     this.db.run('insert or replace into sessions values (?, ?, ?, ?)', [session_id, cwd, keys, new Date().toISOString()])
-    this.emit('session_start', session_id, { cwd, machine: hostname() })
+    this.emit('session_start', session_id, { cwd, machine: this.machine ?? hostname() })
     this.refreshCommands(session_id, cwd, true)
   }
 
@@ -1196,12 +1261,117 @@ export class Watcher {
     return recipients.length && recipients.every((k) => phones.find((p) => p.pubkey === k)?.e2e === 2) ? 2 : 1
   }
 
-  phones(): { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean }[] | null {
+  relayPhones(): { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean }[] | null {
     const v = this.get('phones')
     return v ? JSON.parse(v) : null
   }
 
+  localPhones(): { pubkey: string; name: string; e2e: number; phone_echo: number; created: number; last_seen: number | null; baseline: number }[] {
+    return this.db.query(
+      'select pubkey, name, e2e, phone_echo, created, last_seen, baseline from paired_phones where revoked = 0 order by created asc',
+    ).all() as { pubkey: string; name: string; e2e: number; phone_echo: number; created: number; last_seen: number | null; baseline: number }[]
+  }
+
+  phones(): { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean }[] | null {
+    const relay = this.relayPhones()
+    const local = this.localPhones()
+    if (relay === null && local.length === 0) return null
+    const merged = new Map<string, { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean }>()
+    for (const p of relay ?? []) merged.set(p.pubkey, p)
+    for (const p of local) merged.set(p.pubkey, { name: p.name, pubkey: p.pubkey, e2e: p.e2e, phone_echo: p.phone_echo })
+    return [...merged.values()]
+  }
+
+  isLocalOnlyPhone(pubkey: string): boolean {
+    const local = this.localPhones()
+    if (!local.some((p) => p.pubkey === pubkey)) return false
+    const relay = this.relayPhones() ?? []
+    return !relay.some((p) => p.pubkey === pubkey)
+  }
+
+  hasActivePairCode(nowMs = Date.now()): boolean {
+    return !!this.db.query(
+      'select 1 from pair_codes where used = 0 and expires > ? and attempts < 5 limit 1',
+    ).get(nowMs)
+  }
+
+  createPairCode(pubkey: string, ttlMs = 10 * 60_000, nowMs = Date.now()): { code: string; expires: number } {
+    const code = generatePairCode(pubkey)
+    const hash = sha256Hex(code)
+    const expires = nowMs + ttlMs
+    this.db.run(
+      'insert into pair_codes (code_hash, expires, created, used, attempts) values (?, ?, ?, 0, 0)',
+      [hash, expires, nowMs],
+    )
+    return { code, expires }
+  }
+
+  revokeLocalPhone(target: string): { pubkey: string; name: string; fingerprint: string }[] {
+    const normFp = target.replace(/\s+/g, '').toLowerCase()
+    const matches = this.localPhones().filter((p) => {
+      const fp = fingerprint(p.pubkey)
+      return p.name === target ||
+        fp === target ||
+        fp.replace(/\s+/g, '') === normFp ||
+        p.pubkey === target ||
+        (target.length >= 6 && p.pubkey.startsWith(target))
+    })
+    for (const p of matches) {
+      this.db.run('update paired_phones set revoked = 1 where pubkey = ?', [p.pubkey])
+      this.db.run('delete from phone_cursors where pubkey = ?', [p.pubkey])
+    }
+    if (matches.length) {
+      for (const wake of [...this.directWaiters]) wake()
+      this.pruneOutbox()
+    }
+    return matches.map((p) => ({ pubkey: p.pubkey, name: p.name, fingerprint: fingerprint(p.pubkey) }))
+  }
+
+  revokeByToken(token: string): boolean {
+    const hash = sha256Hex(token)
+    const row = this.db.query('select pubkey from paired_phones where token_hash = ? and revoked = 0').get(hash) as { pubkey: string } | null
+    if (!row) return false
+    this.db.run('update paired_phones set revoked = 1 where pubkey = ?', [row.pubkey])
+    this.db.run('delete from phone_cursors where pubkey = ?', [row.pubkey])
+    for (const wake of [...this.directWaiters]) wake()
+    this.pruneOutbox()
+    return true
+  }
+
+  pruneOutbox(nowMs = Date.now()) {
+    const local = this.localPhones()
+    const localSet = new Set(local.map((p) => p.pubkey))
+    const relaySet = new Set((this.relayPhones() ?? []).map((p) => p.pubkey))
+    const cursors = new Map<string, number>()
+    for (const r of this.db.query('select pubkey, cursor from phone_cursors').all() as { pubkey: string; cursor: number }[]) {
+      cursors.set(r.pubkey, r.cursor)
+    }
+    const rows = this.db.query('select seq, json, relay_acked, created from outbox').all() as {
+      seq: number; json: string; relay_acked: number; created: number
+    }[]
+    const ttlMs = 7 * 86_400_000
+    for (const row of rows) {
+      if (row.created > 0 && nowMs - row.created >= ttlMs) {
+        this.db.run('delete from outbox where seq = ?', [row.seq])
+        continue
+      }
+      let to: string[] = []
+      try {
+        const m = JSON.parse(row.json)
+        if (Array.isArray(m.to)) to = m.to
+      } catch {}
+      const localOnlyTo = to.length > 0 && to.every((pk) => localSet.has(pk) && !relaySet.has(pk))
+      const relaySatisfied = !this.hasRelayConfig || row.relay_acked === 1 || localOnlyTo
+      const relevantLocal = to.length > 0 ? local.filter((p) => to.includes(p.pubkey)) : local
+      const localSatisfied = relevantLocal.every((p) => (cursors.get(p.pubkey) ?? p.baseline) >= row.seq)
+      if (relaySatisfied && localSatisfied) {
+        this.db.run('delete from outbox where seq = ?', [row.seq])
+      }
+    }
+  }
+
   async sync(cfg: { server: string; token: string; machine?: string; device_id?: string }, keys: Keys) {
+    this.hasRelayConfig = true
     // The id can come from the pair response, the sync response, or (after an upgrade) the kv
     // store. It is only used for the new protocol fields; old relays never send it.
     this.machineId = cfg.device_id ?? this.machineId ?? this.get('device_id') ?? undefined
@@ -1212,21 +1382,29 @@ export class Watcher {
     for (;;) {
       ctrl = new AbortController()
       const phones = this.phones()
-      const outbox = phones === null ? [] : (this.db.query('select json from outbox order by seq limit 100').all() as { json: string }[])
-        .map((r) => JSON.parse(r.json))
-        .map((m: Msg) => {
-          const to = m.to?.length ? m.to : phones.map((p) => p.pubkey)
-          const preview = this.pushPreview(m)
-          const v = this.formatFor(to)
-          const tags = m.session_id && PUSH_TAG_TYPES.has(m.type)
-            ? Object.fromEntries(to.filter(isPub).map((pub) => [pub, keys.pushTag(pub, m.session_id!)]))
-            : null
-          return {
-            ...keys.sealMessage('up', m, to, v),
-            ...(tags ? { push_tags: tags } : {}),
-            ...(preview ? { preview: keys.seal('push', { ...m, body: preview }, to, v) } : {}),
-          }
+      const relayPhones = this.relayPhones()
+      const rawRows = phones === null
+        ? []
+        : (this.db.query('select seq, id, json from outbox where relay_acked = 0 order by seq limit 100').all() as { seq: number; id: string; json: string }[])
+      const outbox: any[] = []
+      for (const r of rawRows) {
+        const m: Msg = JSON.parse(r.json)
+        if (m.to?.length && m.to.every((pk) => this.isLocalOnlyPhone(pk))) {
+          this.db.run('update outbox set relay_acked = 1 where seq = ?', [r.seq])
+          continue
+        }
+        const to = m.to?.length ? m.to : phones!.map((p) => p.pubkey)
+        const preview = this.pushPreview(m)
+        const v = this.formatFor(to)
+        const tags = m.session_id && PUSH_TAG_TYPES.has(m.type)
+          ? Object.fromEntries(to.filter(isPub).map((pub) => [pub, keys.pushTag(pub, m.session_id!)]))
+          : null
+        outbox.push({
+          ...keys.sealMessage('up', m, to, v),
+          ...(tags ? { push_tags: tags } : {}),
+          ...(preview ? { preview: keys.seal('push', { ...m, body: preview }, to, v) } : {}),
         })
+      }
       polling = outbox.length === 0 && phones !== null
       const addrs = this.directPort && phones?.length ? this.addresses() : []
       const direct = this.directPort && addrs.length ? { port: this.directPort, addrs } : null
@@ -1247,9 +1425,10 @@ export class Watcher {
           phones?: { name: string; pubkey: string | null; e2e?: number; phone_echo?: number | boolean }[]
           cursor_token?: string; device_id?: string; relay_protocol?: number
         }
-        for (const id of acked) this.db.run('delete from outbox where id = ?', [id])
+        for (const id of acked) this.db.run('update outbox set relay_acked = 1 where id = ?', [id])
+        if (acked.length) this.pruneOutbox()
         const now = (listed ?? []).filter((p): p is { name: string; pubkey: string; e2e?: number; phone_echo?: number | boolean } => !!p.pubkey)
-        const added = phones === null ? [] : now.filter((p) => !phones.some((q) => q.pubkey === p.pubkey))
+        const added = relayPhones === null ? [] : now.filter((p) => !relayPhones.some((q) => q.pubkey === p.pubkey))
         for (const p of added) {
           console.error(new Date().toISOString(), `phone "${p.name}" key ${fingerprint(p.pubkey)}; sending live snapshot`)
         }
@@ -1316,29 +1495,245 @@ export function directAddrs(interfaces = networkInterfaces()): DirectAddr[] {
     .slice(0, 8)
 }
 
-const isPrivatePeer = (peer: string) => {
-  const p = peer.startsWith('::ffff:') ? peer.slice(7) : peer
+export function isPrivatePeer(peer: string): boolean {
+  let p = peer.trim()
+  if (p.toLowerCase().startsWith('::ffff:')) p = p.slice(7)
+  const zoneIdx = p.indexOf('%')
+  if (zoneIdx >= 0) p = p.slice(0, zoneIdx)
   return p.startsWith('127.') || p === '::1' || p.startsWith('10.') || p.startsWith('192.168.') ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(p) ||
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(p)
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(p) ||
+    /^f[cd][0-9a-f]{2}:/i.test(p) ||
+    /^fe[89ab][0-9a-f]:/i.test(p)
+}
+
+let tailscaleCache: { value: string | null; at: number } | null = null
+
+function cachedTailscaleDNS(): string | null {
+  const now = Date.now()
+  if (tailscaleCache && now - tailscaleCache.at < 60_000) return tailscaleCache.value
+  let dns: string | null = null
+  try {
+    const res = Bun.spawnSync(['tailscale', 'status', '--json'], { stdout: 'pipe', stderr: 'pipe' })
+    if (res.exitCode === 0) {
+      const data = JSON.parse(res.stdout.toString('utf8'))
+      const raw = data?.Self?.DNSName
+      if (typeof raw === 'string' && raw.trim()) {
+        dns = raw.trim().replace(/\.$/, '')
+      }
+    }
+  } catch {}
+  tailscaleCache = { value: dns, at: now }
+  return dns
+}
+
+function localMdnsHost(): string | null {
+  let name = ''
+  if (process.platform === 'darwin') {
+    try {
+      const res = Bun.spawnSync(['scutil', '--get', 'LocalHostName'], { stdout: 'pipe', stderr: 'pipe' })
+      if (res.exitCode === 0) name = res.stdout.toString('utf8').trim()
+    } catch {}
+  }
+  if (!name) name = hostname().replace(/\.local$/i, '').trim()
+  return name ? `${name}.local` : null
+}
+
+/** Host hints for QR codes and direct endpoint descriptors: .local, LAN IPv4s, Tailscale MagicDNS, Tailscale IPv4s. */
+export function directHints(addrs = directAddrs()): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (h: string | null | undefined) => {
+    if (!h) return
+    const clean = h.trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  add(localMdnsHost())
+  for (const a of addrs) if (a.network === 'lan') add(a.host)
+  add(cachedTailscaleDNS())
+  for (const a of addrs) if (a.network === 'tailscale') add(a.host)
+  return out
+}
+
+export function readLocalConfig(home = HOME): { enabled?: boolean } | null {
+  try { return JSON.parse(readFileSync(`${home}/local.json`, 'utf8')) } catch { return null }
 }
 
 export function directHandler(
   w: Watcher,
   opts: { machine: string; keys: Keys; now?: () => number },
 ) {
-  const seen = new Map<string, number>() // "phone\nnonce" → expiry (seconds)
+  const seen = new Map<string, number>() // "phone\nnonce" → expiry (seconds), shared by pair + sync
   const active = new Map<string, number>() // concurrent waiters per phone
+  const pairRates = new Map<string, number[]>() // per-peer pairing attempt timestamps (ms)
+
+  const recordNonce = (id: string, nowSec: number) => {
+    seen.set(id, nowSec + 120)
+    if (seen.size > 4096) {
+      for (const [k, exp] of seen) if (exp <= nowSec) seen.delete(k)
+      while (seen.size > 4096) {
+        const oldest = seen.keys().next().value
+        if (oldest === undefined) break
+        seen.delete(oldest)
+      }
+    }
+  }
+
+  const machineInfo = () => ({
+    name: opts.machine,
+    device_id: w.routingId(),
+    direct_id: w.directId,
+    pubkey: opts.keys.pub,
+    protocol: PROTOCOL,
+    version: VERSION,
+    e2e: E2E_VERSION,
+    ...(w.clientUpdate ? { update: w.clientUpdate } : {}),
+  })
+
   return async (req: Request, peer: string | null): Promise<Response> => {
-    const path = new URL(req.url).pathname
-    if (req.method !== 'POST' || path !== '/v1/direct/sync') return Response.json({ error: 'not found' }, { status: 404 })
     if (!peer || !isPrivatePeer(peer)) return Response.json({ error: 'forbidden' }, { status: 403 })
+    const path = new URL(req.url).pathname
+    const nowMs = (opts.now ?? Date.now)()
+    const now = Math.floor(nowMs / 1000)
+
+    if (req.method === 'GET' && path === '/v1/version') {
+      return Response.json({
+        id: w.routingId(),
+        version: VERSION,
+        protocol: PROTOCOL,
+        ...(w.clientUpdate?.latest ? { latest_client_version: w.clientUpdate.latest } : {}),
+      })
+    }
+
+    if (req.method === 'GET' && path === '/v1/direct/info') {
+      return Response.json({
+        name: opts.machine,
+        device_id: w.routingId(),
+        direct_id: w.directId,
+        pubkey: opts.keys.pub,
+        protocol: PROTOCOL,
+        version: VERSION,
+        e2e: E2E_VERSION,
+        pairing: w.hasActivePairCode(nowMs),
+        fingerprint: fingerprint(opts.keys.pub),
+      })
+    }
+
+    if (req.method === 'POST' && path === '/v1/unpair') {
+      const authHeader = req.headers.get('authorization') ?? ''
+      const m = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
+      if (!m || !w.revokeByToken(m[1]!)) return Response.json({ error: 'unauthorized' }, { status: 401 })
+      return Response.json({ ok: true })
+    }
+
+    if (req.method === 'POST' && path === '/v1/direct/pair') {
+      // Per-peer rate limit: max 10 requests per 60s.
+      const peerKey = peer.replace(/^::ffff:/i, '').split('%')[0]!
+      const recent = (pairRates.get(peerKey) ?? []).filter((t) => nowMs - t < 60_000)
+      if (recent.length >= 10) return Response.json({ error: 'rate limited' }, { status: 429 })
+      recent.push(nowMs)
+      pairRates.set(peerKey, recent)
+
+      const phone = req.headers.get('x-perch-phone') ?? ''
+      const ts = req.headers.get('x-perch-ts') ?? ''
+      const nonce = req.headers.get('x-perch-nonce') ?? ''
+      const auth = req.headers.get('x-perch-auth') ?? ''
+      const stamp = Number(ts)
+      if (!isPub(phone) || !/^\d+$/.test(ts) || !nonce || nonce.length > 64 || Math.abs(now - stamp) > 60)
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      const raw = await req.text()
+      if (raw.length > 65_536) return Response.json({ error: 'too large' }, { status: 413 })
+      const key = opts.keys.directKey(phone)
+      if (!sameProof(auth, directRequestProof(key, 'POST', path, ts, nonce, raw)))
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      const nonceId = `${phone}\n${nonce}`
+      if ((seen.get(nonceId) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      let outer: any
+      try { outer = JSON.parse(raw) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
+      if (typeof outer?.sealed !== 'string') return Response.json({ error: 'bad seal' }, { status: 400 })
+
+      const opened = directOpen(key, outer.sealed, `direct-pair-req-v1\n${nonce}`)
+      if (opened === null) return Response.json({ error: 'bad seal' }, { status: 401 })
+
+      let inner: any
+      try { inner = JSON.parse(opened) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
+
+      const name = typeof inner?.name === 'string' ? inner.name.trim() : ''
+      if (!name || name.length > 100) return Response.json({ error: 'invalid name' }, { status: 400 })
+      if (inner?.pubkey !== undefined && inner.pubkey !== phone) return Response.json({ error: 'pubkey mismatch' }, { status: 400 })
+
+      const canonical = normalizePairCode(inner?.code)
+      if (!canonical) {
+        w.db.run('update pair_codes set attempts = attempts + 1 where used = 0 and expires > ? and attempts < 5', [nowMs])
+        return Response.json({ error: 'invalid code' }, { status: 401 })
+      }
+
+      const codeHash = sha256Hex(canonical)
+      const consumed = w.db.run(
+        'update pair_codes set used = 1 where code_hash = ? and used = 0 and expires > ? and attempts < 5',
+        [codeHash, nowMs],
+      ).changes
+      if (consumed !== 1) {
+        w.db.run('update pair_codes set attempts = attempts + 1 where used = 0 and expires > ? and attempts < 5', [nowMs])
+        return Response.json({ error: 'invalid or expired code' }, { status: 401 })
+      }
+
+      // Only record the nonce after HMAC and pairing code checks succeed.
+      recordNonce(nonceId, now)
+
+      const e2e = inner?.e2e === 1 ? 1 : 2
+      const phoneEcho = inner?.phone_echo === 0 || inner?.phone_echo === false ? 0 : 1
+      const token = randomBytes(32).toString('base64url')
+      const tokenHash = sha256Hex(token)
+
+      let baseline = 0
+      w.db.transaction(() => {
+        const headRow = w.db.query('select max(seq) as head from outbox').get() as { head: number | null } | null
+        baseline = headRow?.head ?? 0
+        w.db.run(
+          `insert into paired_phones (pubkey, name, e2e, phone_echo, token_hash, created, last_seen, baseline, revoked)
+           values (?, ?, ?, ?, ?, ?, ?, ?, 0)
+           on conflict(pubkey) do update set
+             name = excluded.name,
+             e2e = excluded.e2e,
+             phone_echo = excluded.phone_echo,
+             token_hash = excluded.token_hash,
+             last_seen = excluded.last_seen,
+             baseline = excluded.baseline,
+             revoked = 0`,
+          [phone, name, e2e, phoneEcho, tokenHash, nowMs, nowMs, baseline],
+        )
+        w.db.run(
+          `insert into phone_cursors (pubkey, cursor) values (?, ?)
+           on conflict(pubkey) do update set cursor = excluded.cursor`,
+          [phone, baseline],
+        )
+        w.snapshotTo(phone)
+      })()
+
+      const sealed = directSeal(
+        key,
+        JSON.stringify({ ok: true, token, head: baseline, machine: machineInfo() }),
+        `direct-pair-res-v1\n${nonce}`,
+      )
+      const payload = JSON.stringify({ sealed })
+      return new Response(payload, {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'x-perch-auth': directResponseProof(key, nonce, payload) },
+      })
+    }
+
+    if (req.method !== 'POST' || path !== '/v1/direct/sync') return Response.json({ error: 'not found' }, { status: 404 })
 
     const phone = req.headers.get('x-perch-phone') ?? ''
     const ts = req.headers.get('x-perch-ts') ?? ''
     const nonce = req.headers.get('x-perch-nonce') ?? ''
     const auth = req.headers.get('x-perch-auth') ?? ''
-    const now = Math.floor((opts.now ?? Date.now)() / 1000)
     const stamp = Number(ts)
     if (!isPub(phone) || !/^\d+$/.test(ts) || !nonce || nonce.length > 64 || Math.abs(now - stamp) > 60)
       return Response.json({ error: 'unauthorized' }, { status: 401 })
@@ -1354,8 +1749,7 @@ export function directHandler(
 
     const id = `${phone}\n${nonce}`
     if ((seen.get(id) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
-    seen.set(id, now + 120)
-    if (seen.size > 2048) for (const [k, exp] of seen) if (exp <= now) seen.delete(k)
+    recordNonce(id, now)
 
     let body: any
     try { body = JSON.parse(raw) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
@@ -1364,10 +1758,10 @@ export function directHandler(
     const acked: string[] = []
     for (const m of Array.isArray(body.outbox) ? body.outbox.slice(0, 100) : []) {
       if (!m || typeof m.id !== 'string' || m.id.length > 64 || !DIRECT_TYPES.has(m.type)) continue
-      // One exact pairing: a machine_id, when present, must match this laptop's id; the name is
-      // only the legacy fallback for old phones.
+      // One exact pairing: a machine_id, when present, must match this laptop's relay id or local direct id;
+      // the name is only the legacy fallback for old phones.
       if (m.machine_id != null) {
-        if (m.machine_id !== w.machineId) continue
+        if (m.machine_id !== w.machineId && m.machine_id !== w.directId) continue
       } else if (m.machine !== opts.machine) continue
       if (m.session_id != null && typeof m.session_id !== 'string') continue
       const opened = opts.keys.openMessage('down', m, phoneKeys)
@@ -1376,8 +1770,23 @@ export function directHandler(
       acked.push(m.id)
     }
 
-    const after = Number(body.after) || 0
+    const localRow = w.db.query(
+      'select baseline from paired_phones where pubkey = ? and revoked = 0',
+    ).get(phone) as { baseline: number } | null
+    const rawAfter = Number(body.after) || 0
+    const after = localRow ? Math.max(rawAfter, localRow.baseline) : rawAfter
+    if (localRow) {
+      w.db.run(
+        `insert into phone_cursors (pubkey, cursor) values (?, ?)
+         on conflict(pubkey) do update set cursor = max(cursor, excluded.cursor)`,
+        [phone, after],
+      )
+      w.db.run('update paired_phones set last_seen = ? where pubkey = ?', [nowMs, phone])
+      w.pruneOutbox(nowMs)
+    }
+
     const wait = Math.min(Number(body.wait) || 0, 25)
+    const routingId = w.routingId()
     // The relay adds `machine` to every up-message it stores; direct rows carry no such field, so
     // add it here too. The phone groups sessions and routes prompts by it.
     const read = (from = after) => {
@@ -1391,7 +1800,7 @@ export function directHandler(
         inbox.push({
           ...opts.keys.sealMessage('up', m, [phone], w.formatFor([phone])),
           machine: opts.machine,
-          ...(w.machineId ? { machine_id: w.machineId } : {}),
+          machine_id: routingId,
         })
       }
       return { inbox, cursor }
@@ -1408,6 +1817,10 @@ export function directHandler(
           w.directWaiters.add(done)
           req.signal.addEventListener('abort', done)
         })
+        // Re-check authorization after wakeup: a revoked phone must get 401 immediately.
+        if (!w.phones()?.some((p) => p.pubkey === phone)) {
+          return Response.json({ error: 'unauthorized' }, { status: 401 })
+        }
         // Rows addressed to another phone were already skipped by the first read; resume after
         // them instead of scanning that range again.
         result = read(result.cursor)
@@ -1418,7 +1831,7 @@ export function directHandler(
       }
     }
 
-    const payload = JSON.stringify({ acked, inbox: result.inbox, cursor: result.cursor })
+    const payload = JSON.stringify({ acked, inbox: result.inbox, cursor: result.cursor, machine: machineInfo() })
     return new Response(payload, {
       status: 200,
       headers: { 'content-type': 'application/json; charset=utf-8', 'x-perch-auth': directResponseProof(key, nonce, payload) },
@@ -1426,10 +1839,75 @@ export function directHandler(
   }
 }
 
+export class DiscoveryService {
+  private child?: ChildProcess
+  private stopped = true
+  private retryTimer?: ReturnType<typeof setTimeout>
+  private onExit = () => this.killChild()
+
+  constructor(private opts: { name: string; port: number; directId: string; pubkey: string }) {}
+
+  start() {
+    if (!this.stopped) return
+    if (process.env.PERCH_NO_DISCOVERY === '1' || process.env.NODE_ENV === 'test') return
+    this.stopped = false
+    process.on('exit', this.onExit)
+    this.spawnChild()
+  }
+
+  private spawnChild() {
+    if (this.stopped) return
+    const { name, port, directId, pubkey } = this.opts
+    const txt = [
+      `id=${directId}`,
+      `fp=${fingerprint(pubkey)}`,
+      `proto=${PROTOCOL}`,
+      `e2e=${E2E_VERSION}`,
+      `name=${name}`,
+    ]
+    const cmd = process.platform === 'darwin'
+      ? ['dns-sd', '-R', name, '_perch._tcp', '.', String(port), ...txt]
+      : process.platform === 'linux'
+        ? ['avahi-publish-service', name, '_perch._tcp', String(port), ...txt]
+        : null
+    if (!cmd) return
+    try {
+      const child = spawn(cmd[0]!, cmd.slice(1), { stdio: 'ignore' })
+      this.child = child
+      child.on('error', () => {
+        // Binary unavailable: skip silently.
+        this.child = undefined
+      })
+      child.on('exit', () => {
+        if (this.child === child) this.child = undefined
+        if (!this.stopped) {
+          this.retryTimer = setTimeout(() => this.spawnChild(), 2_000)
+        }
+      })
+    } catch {
+      this.child = undefined
+    }
+  }
+
+  private killChild() {
+    if (this.child) {
+      try { this.child.kill() } catch {}
+      this.child = undefined
+    }
+  }
+
+  stop() {
+    this.stopped = true
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = undefined }
+    this.killChild()
+    process.off('exit', this.onExit)
+  }
+}
+
 export function serveDirect(w: Watcher, opts: { machine: string; keys: Keys; port?: number }) {
   const handler = directHandler(w, opts)
-  const start = (port: number) => Bun.serve({
-    hostname: '0.0.0.0',
+  const bind = (hostname: string, port: number) => Bun.serve({
+    hostname,
     port,
     idleTimeout: 40,
     maxRequestBodySize: 1_048_576,
@@ -1437,25 +1915,87 @@ export function serveDirect(w: Watcher, opts: { machine: string; keys: Keys; por
       return handler(req, server.requestIP(req)?.address ?? null)
     },
   })
-  const preferred = opts.port ?? Number(process.env.PERCH_DIRECT_PORT ?? 8789)
-  try { return start(preferred) } catch (e) {
-    if ((e as { code?: string }).code !== 'EADDRINUSE') throw e
-    return start(0)
+  const startOnPort = (port: number) => {
+    try {
+      return bind('::', port)
+    } catch (e) {
+      const code = (e as { code?: string }).code
+      if (code === 'EADDRINUSE') throw e
+      return bind('0.0.0.0', port)
+    }
   }
+
+  const candidates: number[] = []
+  let ephemeralRequested = opts.port === 0
+  if (opts.port !== undefined) {
+    candidates.push(opts.port)
+    if (opts.port !== 0) candidates.push(0)
+  } else {
+    const envRaw = process.env.PERCH_DIRECT_PORT
+    const envPort = envRaw !== undefined && envRaw !== '' ? Number(envRaw) : NaN
+    if (envPort === 0) {
+      ephemeralRequested = true
+      candidates.push(0)
+    } else {
+      const savedPort = Number(w.get('direct_port'))
+      if (Number.isInteger(envPort) && envPort > 0) candidates.push(envPort)
+      if (Number.isInteger(savedPort) && savedPort > 0 && !candidates.includes(savedPort)) candidates.push(savedPort)
+      for (let p = 8789; p <= 8799; p++) if (!candidates.includes(p)) candidates.push(p)
+      candidates.push(0)
+    }
+  }
+
+  let server: ReturnType<typeof Bun.serve> | undefined
+  let lastErr: unknown
+  for (const port of candidates) {
+    try {
+      server = startOnPort(port)
+      break
+    } catch (e) {
+      lastErr = e
+      if ((e as { code?: string }).code !== 'EADDRINUSE') throw e
+    }
+  }
+  if (!server) throw lastErr
+  if (!ephemeralRequested && server.port) {
+    w.set('direct_port', String(server.port))
+  }
+  return server
 }
 
 export class DirectService {
   private server?: ReturnType<typeof Bun.serve>
-  constructor(private w: Watcher, private machine: string, private keys: Keys, private port?: number) {}
+  private discovery?: DiscoveryService
+  private enableDiscovery: boolean
+  constructor(
+    private w: Watcher,
+    public machine: string,
+    private keys: Keys,
+    private port?: number,
+    opts?: { discovery?: boolean },
+  ) {
+    this.enableDiscovery = opts?.discovery ?? (port !== 0)
+  }
 
   get listening() { return !!this.server }
   start() {
     if (this.server) return
     this.server = serveDirect(this.w, { machine: this.machine, keys: this.keys, port: this.port })
     this.w.directPort = this.server.port
+    if (this.enableDiscovery && this.server.port) {
+      this.discovery = new DiscoveryService({
+        name: this.machine,
+        port: this.server.port,
+        directId: this.w.directId,
+        pubkey: this.keys.pub,
+      })
+      this.discovery.start()
+    }
     this.w.onOutbox()
   }
   stop() {
+    this.discovery?.stop()
+    this.discovery = undefined
     this.server?.stop(true)
     this.server = undefined
     this.w.directPort = undefined
@@ -1467,7 +2007,7 @@ export class DirectService {
 }
 
 export function serve(w: Watcher, unix = SOCK) {
-  const json = (x: unknown) => Response.json(x)
+  const json = (x: unknown, init?: ResponseInit) => Response.json(x, init)
   return Bun.serve({
     unix,
     idleTimeout: 0, // waiters long-poll for hours
@@ -1476,7 +2016,18 @@ export function serve(w: Watcher, unix = SOCK) {
       if (req.method === 'GET' && path === '/version')
         return json({ name: 'perch', version: VERSION, protocol: PROTOCOL, machine: w.machine ?? hostname(), pid: process.pid })
       if (req.method === 'GET' && path === '/status') return json(w.status())
-      const b = req.method === 'POST' ? await req.json() : {}
+      if (req.method === 'GET' && path === '/direct/devices') {
+        return json({
+          devices: w.localPhones().map((p) => ({
+            name: p.name,
+            pubkey: p.pubkey,
+            fingerprint: fingerprint(p.pubkey),
+            created: p.created,
+            last_seen: p.last_seen,
+          })),
+        })
+      }
+      const b = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
       switch (path) {
         case '/hook/start': return json(w.sessionStart(b) ?? {})
         case '/hook/stop': return json((await w.stop(b)) ?? {})
@@ -1500,6 +2051,46 @@ export function serve(w: Watcher, unix = SOCK) {
           }
           return json(w.directService?.status() ?? { enabled: false, port: null, addrs: [] })
         }
+        case '/direct/pair-code': {
+          if (req.method !== 'POST') return json({ error: 'POST only' }, { status: 405 })
+          if (!w.directService || !w.key) return json({ error: 'direct service not initialized' }, { status: 500 })
+          try {
+            if (!w.directService.listening) w.directService.start()
+          } catch (e) {
+            return json({ error: (e as Error).message }, { status: 500 })
+          }
+          const port = w.directPort
+          if (!port) return json({ error: 'direct listener has no port' }, { status: 500 })
+          const name = w.machine ?? hostname()
+          const { code, expires } = w.createPairCode(w.key)
+          const hosts = directHints(w.addresses())
+          const params = new URLSearchParams({
+            n: name,
+            i: w.routingId(),
+            k: w.key,
+            h: hosts.join(','),
+            p: String(port),
+            c: code,
+          })
+          const qr_url = `perch://pair/v1?${params.toString()}`
+          return json({
+            code,
+            qr_url,
+            fingerprint: fingerprint(w.key),
+            port,
+            hosts,
+            name,
+            direct_id: w.directId,
+            device_id: w.routingId(),
+            expires,
+          })
+        }
+        case '/direct/revoke': {
+          if (req.method !== 'POST') return json({ error: 'POST only' }, { status: 405 })
+          const target = typeof b.target === 'string' ? b.target.trim() : ''
+          if (!target) return json({ error: 'target required' }, { status: 400 })
+          return json({ revoked: w.revokeLocalPhone(target) })
+        }
       }
       return new Response('not found', { status: 404 })
     },
@@ -1522,35 +2113,64 @@ if (import.meta.main) {
   process.on('exit', () => { try { rmSync(lock, { recursive: true, force: true }) } catch {} })
   writeFileSync(pidFile, String(process.pid))
   try { unlinkSync(SOCK) } catch {}
-  const w = new Watcher(`${HOME}/perch.db`)
+  const cfgPath = `${HOME}/config.json`
+  const w = new Watcher(`${HOME}/perch.db`, { hasRelayConfig: false })
   w.reconcile()
   try { const saved = w.get('client_update'); if (saved) w.clientUpdate = JSON.parse(saved) } catch {}
   void w.checkForUpdate()
   setInterval(() => void w.checkForUpdate(), 6 * 3600_000)
   w.recoverPermissions()
   setInterval(() => w.expireStalePermissions(), 5_000)
+
+  const shutdown = () => {
+    try { w.directService?.stop() } catch {}
+    process.exit(0)
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+
+  // One-shot local boot: load identity and start direct serving if enabled or locally paired.
+  const keys = Keys.load(`${HOME}/key.json`)
+  const bootLocal = () => {
+    w.key = keys.pub
+    let cfg: any = null
+    try { if (existsSync(cfgPath)) cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) } catch {}
+    w.machine = cfg?.machine ?? hostname()
+    w.hasRelayConfig = Boolean(cfg?.server && cfg?.token)
+    w.directService = new DirectService(w, w.machine, keys)
+    const localCfg = readLocalConfig(HOME)
+    const shouldStart = localCfg?.enabled === true || w.localPhones().length > 0 || w.hasActivePairCode()
+    if (shouldStart) {
+      try { w.directService.start() } catch (e) {
+        console.error(new Date().toISOString(), 'direct listener failed:', (e as Error).message)
+      }
+    }
+  }
+  bootLocal()
+
   serve(w)
   chmodSync(SOCK, 0o600) // only this user can inject prompts
   console.error(new Date().toISOString(), `watcher ${process.pid} listening on ${SOCK}`)
-  // start syncing as soon as `perch pair` writes a config; restarting would cut off the sessions' waiters
-  const cfgPath = `${HOME}/config.json`
-  const tryStart = () => {
+
+  // Poll for relay config.json so `perch pair` can start relay sync without killing live sessions.
+  const tryStartRelay = () => {
     if (!existsSync(cfgPath)) return
+    let cfg: any
+    try { cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) } catch { return }
+    if (!cfg?.server || !cfg?.token) return
     clearInterval(timer)
-    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'))
-    const keys = Keys.load(`${HOME}/key.json`)
-    w.key = keys.pub
+    w.hasRelayConfig = true
     w.machine = cfg.machine ?? hostname()
     w.machineId = cfg.device_id ?? w.get('device_id') ?? undefined
-    w.directService = new DirectService(w, w.machine, keys)
-    if (cfg.direct !== false) {
-      try { w.directService.start() } catch (e) {
+    if (w.directService) w.directService.machine = w.machine
+    if (cfg.direct !== false && !w.directService?.listening) {
+      try { w.directService?.start() } catch (e) {
         console.error(new Date().toISOString(), 'direct listener failed:', (e as Error).message)
       }
     }
     console.error(new Date().toISOString(), `syncing with ${cfg.server}, key ${fingerprint(keys.pub)}`)
     w.sync(cfg, keys)
   }
-  const timer = setInterval(tryStart, 5_000)
-  tryStart()
+  const timer = setInterval(tryStartRelay, 5_000)
+  tryStartRelay()
 }
