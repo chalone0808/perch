@@ -78,15 +78,18 @@ twice, because Esc at an empty prompt reopens `/rewind`.
 ### Client commands
 
 ```sh
-perch status                     # relay, key, direct, watcher state
-perch version                    # client and relay versions
-perch pair <server> <code>       # connect or move this laptop; reloads a running watcher
-perch unpair                     # remove this laptop from the relay; local history stays
-perch direct on|off|status       # direct LAN/Tailscale transport
-perch away|home                  # pause or resume phone notifications
-perch restart                    # reload the watcher
-perch update                     # git pull this client checkout and reload
-perch send <session> <text>      # inject a phone message locally
+perch status                         # relay, key, direct, watcher state
+perch version                        # client and relay versions
+perch pair <server> <code>           # connect or move this laptop; reloads a running watcher
+perch unpair                         # remove this laptop from the relay; local history & direct mode stay
+perch direct pair                    # print QR + one-time code to pair a phone directly (no relay)
+perch direct devices                 # list locally paired phones
+perch direct revoke <name|fp>        # revoke a locally paired phone immediately
+perch direct on|off|status           # enable/disable/inspect direct LAN/Tailscale serving
+perch away|home                      # pause or resume phone notifications
+perch restart                        # reload the watcher
+perch update                         # git pull this client checkout and reload
+perch send <session> <text>          # inject a phone message locally
 ```
 
 Unpair on the phone (**Settings → Computers**, swipe left) or with
@@ -94,8 +97,45 @@ Unpair on the phone (**Settings → Computers**, swipe left) or with
 history stay on the computer, and it can be paired again with a new code. The
 phone can only unpair a computer, never another phone.
 
-Config and state live in `~/.perch` (`config.json`, keys, hooks, socket). Do not
+Config and state live in `~/.perch` (`config.json`, `local.json`, keys, hooks, socket, `perch.db`). Do not
 edit `config.json` by hand; re-pairing rewrites it.
+
+## Local Direct Mode (No Relay)
+
+You can pair an iPhone directly with this computer over LAN or Tailscale without
+running a relay or creating an account:
+
+```sh
+perch direct pair
+```
+
+This ensures the watcher is running, enables local serving (`~/.perch/local.json`,
+mode `0600`), advertises `_perch._tcp` via Bonjour (`dns-sd` / `avahi-publish-service`),
+and prints a terminal QR code, a one-time pairing code (`XXXXX-XXXXXXXX`), the
+computer's key fingerprint, and its reachable addresses.
+
+In the iOS app's Setup screen, tap **Connect to a computer directly** and scan the
+QR code, pick the computer from the Nearby list, or enter the address and code
+manually.
+
+- **Security**: Pairing codes expire after 10 minutes, are single-use, and lock out
+  after 5 failed attempts. The 5-character prefix is a checksum of the computer's
+  public key, verified by the phone before pairing. Pairing requests and responses
+  are AES-256-GCM sealed and HMAC-authenticated with the X25519 direct key; only
+  private LAN/loopback/Tailscale peers are accepted. Revoke a lost phone with
+  `perch direct revoke <name|fingerprint>` (takes effect immediately on the next
+  request or wakes any active long-poll with HTTP 401).
+- **No background push**: Without a relay there is no APNs gateway. Sync, approvals,
+  and terminal menus work whenever the app is open; notifications arrive when the
+  app foregrounds.
+- **Outbox retention**: Plaintext outbox rows in `~/.perch/perch.db` are pruned as
+  soon as every paired phone (and the relay, in hybrid mode) has acknowledged past
+  their sequence number, with a 7-day TTL backstop for offline phones. A newly paired
+  phone starts at its pairing baseline plus a live snapshot and never replays older
+  history.
+- **Hybrid mode**: Local direct mode and relay pairing can coexist. `perch unpair`
+  removes only the relay pairing (`config.json`) and keeps local direct serving active
+  when enabled or locally paired phones exist.
 
 ## Updating
 
