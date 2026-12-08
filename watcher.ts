@@ -453,7 +453,7 @@ export class Watcher {
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -476,6 +476,12 @@ export class Watcher {
     if (!cols.has('relay_acked')) this.db.run('alter table outbox add column relay_acked integer not null default 0')
     if (!cols.has('created')) this.db.run('alter table outbox add column created integer not null default 0')
     this.db.run('update outbox set created = ? where created = 0', [Date.now()])
+
+    const sessionCols = new Set(
+      (this.db.query('pragma table_info(sessions)').all() as { name: string }[]).map((c) => c.name),
+    )
+    if (!sessionCols.has('agent')) this.db.run('alter table sessions add column agent text')
+    if (!sessionCols.has('agent_desktop')) this.db.run('alter table sessions add column agent_desktop integer not null default 0')
 
     let directId = this.get('direct_id')
     if (!directId) {
@@ -541,10 +547,15 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd from sessions where keys is not null order by updated desc`)
-      .all() as { id: string; cwd: string }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where keys is not null order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number }[]
     for (const s of live) {
-      this.emit('session_start', s.id, { cwd: s.cwd, machine: this.machine ?? hostname() }, false, to, true)
+      this.emit('session_start', s.id, {
+        cwd: s.cwd,
+        machine: this.machine ?? hostname(),
+        agent: s.agent ?? 'claude',
+        agent_desktop: s.agent_desktop === 1,
+      }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
     for (const [request_id, p] of this.perms) {
@@ -577,8 +588,9 @@ export class Watcher {
 
   // ---- called by hooks ----
 
-  sessionStart({ session_id, cwd, keys, transcript, source }: {
+  sessionStart({ session_id, cwd, keys, transcript, source, agent, agent_desktop }: {
     session_id: string; cwd: string; keys: string | null; transcript?: string | null; source?: string
+    agent?: string; agent_desktop?: boolean
   }) {
     this.claim(session_id, keys)
     this.setActive(session_id, false) // a fresh (or resumed) session starts idle
@@ -597,8 +609,17 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    this.db.run('insert or replace into sessions values (?, ?, ?, ?)', [session_id, cwd, keys, new Date().toISOString()])
-    this.emit('session_start', session_id, { cwd, machine: this.machine ?? hostname() })
+    const existing = this.db.query('select agent, agent_desktop from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number } | null
+    const agentName = agent ?? existing?.agent ?? 'claude'
+    const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
+    this.db.run(
+      'insert or replace into sessions (id, cwd, keys, updated, agent, agent_desktop) values (?, ?, ?, ?, ?, ?)',
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0],
+    )
+    this.emit('session_start', session_id, {
+      cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
+    })
     this.refreshCommands(session_id, cwd, true)
   }
 

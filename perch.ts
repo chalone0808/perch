@@ -67,7 +67,7 @@ switch (cmd) {
     const { stdin, stdout } = process
     const view = new TerminalScreen(stdout.columns ?? 80, stdout.rows ?? 24)
     const proc = Bun.spawn(['claude', '--settings', settings, ...args], {
-      env: { ...process.env, PERCH_KEYS: keysSock },
+      env: { ...process.env, PERCH_KEYS: keysSock, PERCH_AGENT: 'claude' },
       terminal: {
         cols: stdout.columns ?? 80,
         rows: stdout.rows ?? 24,

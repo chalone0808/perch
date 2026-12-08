@@ -66,7 +66,11 @@ try {
   switch (event) {
     case 'start':
       await ensureWatcher()
-      await call('/hook/start', { session_id, cwd: input.cwd, keys, transcript, source: input.source })
+      await call('/hook/start', {
+        session_id, cwd: input.cwd, keys, transcript, source: input.source,
+        agent: process.env.PERCH_AGENT ?? 'claude',
+        agent_desktop: process.env.PERCH_AGENT_DESKTOP === '1',
+      })
       break
     case 'stop':
       await call('/hook/stop', { session_id, cwd: input.cwd, text: input.last_assistant_message ?? '', keys, transcript })
