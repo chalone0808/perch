@@ -269,6 +269,16 @@ describe('antigravity & agy adapters', () => {
     })
     expect(readTool?.alsoCheckPermission).toBe(false)
 
+    // Unknown, MCP, and orchestration tools are gated (fail closed)
+    for (const name of ['call_mcp_tool', 'mcp_github_create_issue', 'manage_subagents', 'schedule', 'unknown_tool']) {
+      const gated = agyAdapter.normalizeHook({
+        event: 'tool',
+        raw: { conversationId: 'conv-1', cwd: '/work', toolCall: { id: 't3', name, args: {} } },
+        env: {},
+      })
+      expect(gated?.alsoCheckPermission).toBe(true)
+    }
+
     // Permission formatting
     expect(readTool?.defaultOutput).toEqual({ decision: 'allow' })
     expect(antigravityAdapter.formatPermissionOutput({ behavior: 'allow' }, { event: 'tool', raw: {}, env: {} }))

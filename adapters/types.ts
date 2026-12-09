@@ -36,7 +36,7 @@ export interface NormalizedHookResult {
   alsoCheckPermission?: boolean
   /**
    * Default stdout JSON emitted when the hook finishes normally without a permission
-   * decision (for example, Antigravity's `{"decision":"ask"}` or `{}`).
+   * decision (for example, Antigravity's `{"decision":"allow"}` or `{}`).
    */
   defaultOutput?: Record<string, unknown> | null
 }

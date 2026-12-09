@@ -14,16 +14,23 @@ import type {
 const HOOK_KEY = 'perch'
 const MARKER = '--adapter antigravity'
 
-// Mutating / shell tools gated through Perch's away-mode approval flow on PreToolUse.
-// Read-only tools are still logged via /hook/tool without prompting the phone.
-const GATED_TOOLS = new Set([
-  'run_command',
-  'send_command_input',
-  'write_file',
-  'write_to_file',
-  'edit_file',
-  'replace_file_content',
-  'multi_replace_file_content',
+// Read-only tools are logged via /hook/tool without prompting the phone. Everything else,
+// including unknown tools, MCP calls, subagents, and scheduling, is gated through Perch's
+// approval flow. The retired names remain here for older Antigravity/agy builds.
+const READ_ONLY_TOOLS = new Set([
+  'read_file',
+  'list_resources',
+  'read_resource',
+  'search_web',
+  'ask_question',
+  'view_file',
+  'list_dir',
+  'list_directory',
+  'grep_search',
+  'search_files',
+  'read_url_content',
+  'command_status',
+  'browser_preview',
 ])
 
 const hookCmd = (opts: HookConfigOptions, event: string) =>
@@ -146,11 +153,12 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
           ? raw.tool_name
           : 'tool'
       const tool_input = raw.toolCall?.args ?? raw.tool_input ?? {}
-      const gate = env.PERCH_AGY_GATE_ALL === '1' || GATED_TOOLS.has(tool_name)
+      const gate = env.PERCH_AGY_GATE_ALL === '1' || !READ_ONLY_TOOLS.has(tool_name)
       return {
         perchEvent: 'tool',
         payload: { ...base, tool_name, tool_input },
         alsoCheckPermission: gate,
+        // Read-only tools only: `allow` defers to Antigravity's own policy; it does not approve.
         defaultOutput: { decision: 'allow' },
       }
     }
