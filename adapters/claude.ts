@@ -19,6 +19,8 @@ export const claudeAdapter: AgentAdapter = {
   displayName: 'Claude Code',
   isDesktop: false,
   supportsPty: true,
+  inlineShellPrefixes: ['!'],
+  inlineShellAcceptance: 'transcript',
 
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null {
     const { event, raw, env } = ctx

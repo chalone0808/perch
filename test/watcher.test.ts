@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test'
 import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Watcher, discoverCommands, retryDelay, serve, toDecision, toolSummary, taskNote, type Msg } from '../watcher'
+import { Watcher, discoverCommands, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../watcher'
 import { Keys, fingerprint } from '../e2e'
 import { VERSION, PROTOCOL } from '../version'
 
@@ -135,6 +135,47 @@ test('a Claude Code bash-in-prompt (! command) is delivered via its bash-input t
     return true
   }
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript })
+  w.receive(msg('presence', { away: true }, null as any))
+  w.receive(msg('prompt', { text: '! git status' }))
+  await Bun.sleep(50)
+  const types = out(w).map((m) => m.type)
+  expect(types).toContain('delivered')
+  expect(types).not.toContain('delivery_failed')
+  expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
+test('transcriptTook strips any adapter-declared inline-shell prefix', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'perch-shell-prefix-')), 's1.jsonl')
+  writeFileSync(path, JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: '<bash-input>git status</bash-input>' },
+  }) + '\n')
+  expect(transcriptTook(path, 0, '/run git status', ['!', '/run'])).toBe(true)
+  expect(transcriptTook(path, 0, '! git status')).toBe(true)
+  expect(transcriptTook(path, 0, '$ git status', ['$'])).toBe(true)
+})
+
+test('a non-Claude inline-shell prompt is delivered using that adapter’s prefixes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-codex-shell-'))
+  const transcript = join(dir, 's1.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  let pasted = ''
+  w.keyDelay = 0
+  w.acceptWait = 100
+  w.keys = async (_sock, data) => {
+    sent.push(data)
+    if (data.startsWith('\x1b[200~')) pasted = data.slice(6, -6)
+    if (data === '\r') {
+      appendFileSync(transcript, JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: pasted },
+      }) + '\n')
+    }
+    return true
+  }
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'codex' })
   w.receive(msg('presence', { away: true }, null as any))
   w.receive(msg('prompt', { text: '! git status' }))
   await Bun.sleep(50)

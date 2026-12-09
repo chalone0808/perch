@@ -46,6 +46,8 @@ export const codexAdapter: AgentAdapter = {
   displayName: 'Codex',
   isDesktop: false,
   supportsPty: true,
+  inlineShellPrefixes: ['!'],
+  inlineShellAcceptance: 'transcript',
 
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null {
     const { event, raw, env } = ctx

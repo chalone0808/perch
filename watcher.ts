@@ -14,6 +14,7 @@ import {
   type Version,
 } from './e2e'
 import { relayFetch } from './net'
+import { getAdapter } from './adapters'
 import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
@@ -105,9 +106,14 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-// A user prompt or queued message in a Claude Code transcript (after byte [from]) starting with
+// A user prompt or queued message in an agent transcript (after byte [from]) starting with
 // [needle], compared with whitespace collapsed.
-export function transcriptTook(path: string, from: number, needle: string): boolean {
+export function transcriptTook(
+  path: string,
+  from: number,
+  needle: string,
+  shellPrefixes: readonly string[] = ['!'],
+): boolean {
   let tail = ''
   try {
     const fd = openSync(path, 'r')
@@ -129,12 +135,18 @@ export function transcriptTook(path: string, from: number, needle: string): bool
     if (content === null) continue
     const normalized = oneLine(content)
     if (normalized.startsWith(needle)) return true
-    // Claude Code's bash-in-prompt mode (`! command`) is recorded as
-    // <bash-input>command</bash-input>, not as a normal prompt; the leading bang is stripped.
+    // Claude Code's bash-in-prompt mode (and compatible agents) is recorded as
+    // <bash-input>command</bash-input>, not as a normal prompt; the inline-shell prefix is stripped.
     const bash = /<bash-input>([\s\S]*?)<\/bash-input>/.exec(content)
     if (bash) {
       const command = oneLine(bash[1])
-      const wanted = oneLine(needle).replace(/^!\s*/, '')
+      let wanted = oneLine(needle)
+      for (const prefix of [...shellPrefixes].sort((a, b) => b.length - a.length)) {
+        if (wanted.startsWith(prefix)) {
+          wanted = wanted.slice(prefix.length).trimStart()
+          break
+        }
+      }
       if (wanted && command.startsWith(wanted)) return true
     }
   }
@@ -1186,9 +1198,17 @@ export class Watcher {
       mark('failed')
       this.emit('delivery_failed', session, { ids, error }, this.away)
     }
-    // Keystrokes reaching the terminal don't mean Claude Code took them (its input may not have had
-    // focus, or the Enter was swallowed). It records every message it takes in the transcript, so
+    const sessionRow = this.db.query('select cwd, agent from sessions where id = ?')
+      .get(session) as { cwd: string | null; agent: string | null } | null
+    const adapter = getAdapter(sessionRow?.agent)
+    const shellPrefixes = adapter?.inlineShellPrefixes ?? []
+    const firstText = typeof queued[0]?.text === 'string' ? queued[0].text.trimStart() : ''
+    const inlineShell = shellPrefixes.some((prefix) => firstText.startsWith(prefix))
+    const typedShell = inlineShell && adapter?.inlineShellAcceptance === 'typed'
+    // Keystrokes reaching the terminal don't mean the agent took them (its input may not have had
+    // focus, or the Enter was swallowed). Agents record accepted prompts in their transcript, so
     // wait for that; press Enter once more in case the text sits unsubmitted, then give up loudly.
+    // Inline-shell prompts that have no transcript acknowledgment use the adapter's typed mode.
     const path = this.read.get(session)?.path
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
@@ -1196,9 +1216,9 @@ export class Watcher {
       const row = this.db.query('select keys, agent_desktop from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number } | null
       return fail(row && row.keys === null && row.agent_desktop === 1 ? 'desktop session does not accept typed prompts' : 'session ended')
     }
-    if (path && !(await this.accepted(path, from, text))) {
+    if (!typedShell && path && !(await this.accepted(path, from, text, shellPrefixes))) {
       await this.type(session, ['\r'])
-      if (!(await this.accepted(path, from, text))) return fail('not taken')
+      if (!(await this.accepted(path, from, text, shellPrefixes))) return fail('not taken')
     }
     // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the prompt
     // up from here. The source inbox id lets the sending phone drop the echo of its own bubble.
@@ -1222,11 +1242,11 @@ export class Watcher {
 
   /// Whether the transcript, past [from], shows Claude Code took [text]: as a prompt (idle) or a
   /// queue entry (mid-turn, sent at the next step).
-  async accepted(path: string, from: number, text: string) {
+  async accepted(path: string, from: number, text: string, shellPrefixes: readonly string[] = ['!']) {
     const needle = oneLine(text).slice(0, 80)
     const end = Date.now() + this.acceptWait
     for (;;) {
-      if (transcriptTook(path, from, needle)) return true
+      if (transcriptTook(path, from, needle, shellPrefixes)) return true
       if (Date.now() >= end) return false
       await Bun.sleep(150)
     }

@@ -87,6 +87,17 @@ export interface AgentAdapter {
   readonly isDesktop: boolean
   /** True when `perch <command>` launches a CLI binary inside a Perch PTY. */
   readonly supportsPty: boolean
+  /**
+   * Inline-shell prefixes this agent executes locally instead of sending to the model
+   * (for example `!command`). Empty for agents without inline shell.
+   */
+  readonly inlineShellPrefixes: readonly string[]
+  /**
+   * How a typed inline-shell prompt is acknowledged. `transcript` waits for the agent's
+   * transcript/hook record; `typed` trusts successful terminal input when the agent exposes
+   * no other acknowledgment. Defaults to `transcript`.
+   */
+  readonly inlineShellAcceptance?: 'transcript' | 'typed'
 
   /** Translate an incoming hook payload into a Perch watcher request, or `null` to ignore. */
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null

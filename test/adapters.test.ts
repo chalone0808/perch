@@ -27,6 +27,11 @@ describe('adapter registry', () => {
     expect(resolveHookAdapter(undefined, {}).id).toBe('claude')
     expect(resolveHookAdapter(undefined, { PERCH_AGENT: 'codex' }).id).toBe('codex')
     expect(resolveHookAdapter('antigravity', { PERCH_AGENT: 'claude' }).id).toBe('antigravity')
+    expect(claudeAdapter.inlineShellPrefixes).toEqual(['!'])
+    expect(codexAdapter.inlineShellPrefixes).toEqual(['!'])
+    expect(agyAdapter.inlineShellPrefixes).toEqual(['!'])
+    expect(antigravityAdapter.inlineShellPrefixes).toEqual([])
+    expect(claudeAdapter.inlineShellAcceptance).toBe('transcript')
   })
 })
 
