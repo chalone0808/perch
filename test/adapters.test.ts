@@ -142,9 +142,9 @@ describe('codex adapter', () => {
     expect(desktop?.payload.keys).toBeNull()
 
     expect(codexAdapter.formatPermissionOutput({ behavior: 'allow' }, { event: 'permission', raw: {}, env: {} }))
-      .toEqual({ decision: 'allow' })
+      .toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
     expect(codexAdapter.formatPermissionOutput({ behavior: 'deny', message: 'nope' }, { event: 'permission', raw: {}, env: {} }))
-      .toEqual({ decision: 'block', reason: 'nope' })
+      .toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'nope' } } })
     expect(codexAdapter.formatPermissionOutput(null, { event: 'permission', raw: {}, env: {} }))
       .toBeNull()
   })
@@ -263,8 +263,9 @@ describe('antigravity & agy adapters', () => {
     expect(readTool?.alsoCheckPermission).toBe(false)
 
     // Permission formatting
+    expect(readTool?.defaultOutput).toEqual({ decision: 'allow' })
     expect(antigravityAdapter.formatPermissionOutput({ behavior: 'allow' }, { event: 'tool', raw: {}, env: {} }))
-      .toEqual({ decision: 'allow' })
+      .toEqual({ decision: 'auto_approve' })
     expect(antigravityAdapter.formatPermissionOutput({ behavior: 'deny', message: 'no' }, { event: 'tool', raw: {}, env: {} }))
       .toEqual({ decision: 'deny', reason: 'no' })
     expect(antigravityAdapter.formatPermissionOutput(null, { event: 'tool', raw: {}, env: {} }))
@@ -330,7 +331,7 @@ describe('end-to-end hook.ts against Watcher', () => {
       expect(startMsg.body.agent).toBe('codex')
       expect(startMsg.body.agent_desktop).toBe(false)
 
-      // Away mode + permission deny -> Codex receives { decision: 'block', reason }
+      // Away mode + permission deny -> Codex receives its PermissionRequest hook output
       env.w.away = true
       const pPerm = env.runHook(
         ['--adapter', 'codex', 'permission'],
@@ -356,7 +357,12 @@ describe('end-to-end hook.ts against Watcher', () => {
 
       expect(await pPerm.exited).toBe(0)
       const stdout = await new Response(pPerm.stdout).text()
-      expect(JSON.parse(stdout.trim())).toEqual({ decision: 'block', reason: 'Blocked on phone' })
+      expect(JSON.parse(stdout.trim())).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PermissionRequest',
+          decision: { behavior: 'deny', message: 'Blocked on phone' },
+        },
+      })
     } finally {
       env.cleanup()
     }
@@ -381,7 +387,7 @@ describe('end-to-end hook.ts against Watcher', () => {
       expect(startMsg.body.agent).toBe('antigravity')
       expect(startMsg.body.agent_desktop).toBe(true)
 
-      // Away mode + PreToolUse(run_command) -> allow from phone -> { decision: 'allow' }
+      // Away mode + PreToolUse(run_command) -> allow from phone -> auto_approve
       env.w.away = true
       const pTool = env.runHook(
         ['--adapter', 'antigravity', 'tool'],
@@ -411,7 +417,7 @@ describe('end-to-end hook.ts against Watcher', () => {
 
       expect(await pTool.exited).toBe(0)
       const stdout = await new Response(pTool.stdout).text()
-      expect(JSON.parse(stdout.trim())).toEqual({ decision: 'allow' })
+      expect(JSON.parse(stdout.trim())).toEqual({ decision: 'auto_approve' })
 
       // Attempting to send a phone prompt to a desktop session fails cleanly without PTY
       env.w.receive({

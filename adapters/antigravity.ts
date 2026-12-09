@@ -35,12 +35,11 @@ export function antigravityHooksPath(homeDir: string): string {
 
 function readJsonFile(path: string): Record<string, any> {
   if (!existsSync(path)) return {}
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    return {}
+  const parsed = JSON.parse(readFileSync(path, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`refusing to overwrite non-object hooks file: ${path}`)
   }
+  return parsed
 }
 
 function detectAntigravityFlavor(
@@ -152,7 +151,7 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
         perchEvent: 'tool',
         payload: { ...base, tool_name, tool_input },
         alsoCheckPermission: gate,
-        defaultOutput: { decision: 'ask' },
+        defaultOutput: { decision: 'allow' },
       }
     }
     case 'result': {
@@ -164,7 +163,8 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
       return { perchEvent: 'result', payload: { ...base, tool_name }, defaultOutput: {} }
     }
     case 'stop':
-      return { perchEvent: 'stop', payload: { ...base, text: '' }, defaultOutput: { decision: 'stop' } }
+      // No decision means allow the stop; `continue` would re-enter the execution loop.
+      return { perchEvent: 'stop', payload: { ...base, text: '' }, defaultOutput: {} }
     default:
       return null
   }
@@ -178,7 +178,7 @@ function formatAntigravityPermissionOutput(decision: PermissionDecision | null):
       reason: decision.message ?? 'Denied from phone',
     }
   }
-  const out: Record<string, unknown> = { decision: 'allow' }
+  const out: Record<string, unknown> = { decision: 'auto_approve' }
   if (decision.updatedInput && typeof decision.updatedInput === 'object') {
     out.overwrite = decision.updatedInput
   }

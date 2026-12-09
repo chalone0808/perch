@@ -475,7 +475,7 @@ export class Watcher {
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -504,6 +504,12 @@ export class Watcher {
     )
     if (!sessionCols.has('agent')) this.db.run('alter table sessions add column agent text')
     if (!sessionCols.has('agent_desktop')) this.db.run('alter table sessions add column agent_desktop integer not null default 0')
+    if (!sessionCols.has('ended')) {
+      // Before desktop agents, NULL keys meant "ended". Preserve that for existing rows; new
+      // desktop sessions set ended=0 explicitly while keeping keys NULL.
+      this.db.run('alter table sessions add column ended integer not null default 0')
+      this.db.run('update sessions set ended = 1 where keys is null')
+    }
 
     let directId = this.get('direct_id')
     if (!directId) {
@@ -569,7 +575,7 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where keys is not null order by updated desc`)
+    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where ended = 0 order by updated desc`)
       .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
@@ -636,7 +642,7 @@ export class Watcher {
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     this.db.run(
-      'insert or replace into sessions (id, cwd, keys, updated, agent, agent_desktop) values (?, ?, ?, ?, ?, ?)',
+      'insert or replace into sessions (id, cwd, keys, updated, agent, agent_desktop, ended) values (?, ?, ?, ?, ?, ?, 0)',
       [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0],
     )
     this.emit('session_start', session_id, {
@@ -684,13 +690,13 @@ export class Watcher {
 
   // The conversation ended or was replaced. Deliveries for it fail visibly.
   end(session_id: string, reason: string) {
-    const row = this.db.query('select keys from sessions where id = ?').get(session_id) as { keys: string | null } | null
-    if (row && row.keys === null) return // already ended
+    const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
+    if (row && row.ended === 1) return // already ended
     this.setActive(session_id, false)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
     this.releaseTerminal(session_id)
-    this.db.run('update sessions set keys = null where id = ?', [session_id])
+    this.db.run('update sessions set keys = null, ended = 1 where id = ?', [session_id])
     this.expireApprovals(session_id)
     const queued = this.db.query(`select id from inbox where session_id = ? and state = 'queued'`).all(session_id) as { id: string }[]
     if (queued.length) {
@@ -1522,7 +1528,7 @@ export class Watcher {
           // The handshake arrived after a turn began: report every live session's current state.
           // Idle sessions also clear a stale "working" left by a previous watcher process.
           if (was < 4 && advertised >= 4) {
-            const live = this.db.query(`select id from sessions where keys is not null`).all() as { id: string }[]
+            const live = this.db.query(`select id from sessions where ended = 0`).all() as { id: string }[]
             for (const session of live) {
               this.emit('turn', session.id, { working: this.active.has(session.id) })
             }

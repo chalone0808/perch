@@ -32,12 +32,11 @@ function isPerchEntry(entry: any): boolean {
 
 function readJsonFile(path: string): Record<string, any> {
   if (!existsSync(path)) return {}
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    return {}
+  const parsed = JSON.parse(readFileSync(path, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`refusing to overwrite non-object hooks file: ${path}`)
   }
+  return parsed
 }
 
 export const codexAdapter: AgentAdapter = {
@@ -110,13 +109,12 @@ export const codexAdapter: AgentAdapter = {
 
   formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
     if (!decision) return null
-    if (decision.behavior === 'deny') {
-      return {
-        decision: 'block',
-        reason: decision.message ?? 'Denied from phone',
-      }
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision,
+      },
     }
-    return { decision: 'allow' }
   },
 
   buildHookConfig(opts: HookConfigOptions): Record<string, unknown> {

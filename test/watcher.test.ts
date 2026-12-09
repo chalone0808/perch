@@ -185,6 +185,17 @@ test('a non-Claude inline-shell prompt is delivered using that adapter’s prefi
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
 })
 
+test('desktop sessions appear in new-phone snapshots and can end without a PTY', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  setPhones(w, [{ name: 'iPhone', pubkey: KEY_A, e2e: 2, phone_echo: 1 }])
+  w.snapshotTo(KEY_A)
+  const started = out(w).find((m) => m.type === 'session_start' && m.session_id === 'desk')
+  expect(started?.body.agent_desktop).toBe(true)
+  expect(w.endFromHook({ session_id: 'desk', reason: 'other', keys: null })).toBe(true)
+  expect(out(w).map((m) => m.type)).toContain('session_end')
+})
+
 test('a swallowed Enter is pressed again; text Claude Code never takes is reported, not delivered', async () => {
   const retried = recording((enter) => enter === 2)
   retried.w.receive(msg('prompt', { text: 'second try' }))
