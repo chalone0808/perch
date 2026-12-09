@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 export const START_AGENTS = ['claude', 'codex', 'agy'] as const
 export type StartAgent = (typeof START_AGENTS)[number]
@@ -13,7 +14,6 @@ export type StartConfig = {
 export type StartAdvertisement = {
   enabled: true
   agents: StartAgent[]
-  default_label?: string
 }
 
 const FILE = 'session-start.json'
@@ -69,7 +69,7 @@ export function writeStartConfig(home: string, config: StartConfig): void {
   const normalized = normalizeStartConfig(config)
   mkdirSync(home, { recursive: true, mode: 0o700 })
   const path = startConfigPath(home)
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+  const tmp = `${path}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`
   const fd = openSync(tmp, 'w', 0o600)
   try {
     writeFileSync(fd, JSON.stringify(normalized, null, 2) + '\n')
@@ -124,8 +124,14 @@ export function resolveSessionTarget(root: string, name: string): string {
   const ancestorReal = realpath(ancestor)
   if (!inside(rootReal, ancestorReal)) throw new Error('session path escapes the configured root')
 
-  if (existsSync(target)) {
-    if (lstatSync(target).isSymbolicLink()) throw new Error('session target cannot be a symbolic link')
+  let targetStat: ReturnType<typeof lstatSync> | null = null
+  try {
+    targetStat = lstatSync(target)
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT') throw e
+  }
+  if (targetStat) {
+    if (targetStat.isSymbolicLink()) throw new Error('session target cannot be a symbolic link')
     const real = realpath(target)
     if (!inside(rootReal, real) || !statSync(real).isDirectory()) {
       throw new Error('session target must be a directory inside the configured root')
@@ -149,10 +155,8 @@ export function startAdvertisement(config: StartConfig): StartAdvertisement | nu
   if (!config.enabled) return null
   const agents = START_AGENTS.filter((agent) => !!effectiveRoot(config, agent))
   if (!agents.length) return null
-  const first = config.root ?? effectiveRoot(config, agents[0]!)
   return {
     enabled: true,
     agents: [...agents],
-    ...(first ? { default_label: basename(first) || 'sessions' } : {}),
   }
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -6,7 +7,7 @@ export type TrustResult = { warnings: string[] }
 
 function atomicWrite(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+  const tmp = `${path}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`
   const fd = openSync(tmp, 'w', 0o600)
   try {
     writeFileSync(fd, text)
@@ -18,6 +19,35 @@ function atomicWrite(path: string, text: string): void {
   } catch (e) {
     try { unlinkSync(tmp) } catch {}
     throw e
+  }
+}
+
+/// Serializes trust file read-modify-write across concurrent starts via an advisory lock file.
+function withTrustLock<T>(lockDir: string, fn: () => T): T {
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+  const lockPath = join(lockDir, 'trust.lock')
+  let acquired = false
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4))
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600)
+      try { writeFileSync(fd, `${process.pid}\n`) } finally { closeSync(fd) }
+      acquired = true
+      break
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e
+      // Clear a stale lock left by a crashed process.
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 30_000) unlinkSync(lockPath)
+      } catch {}
+      Atomics.wait(sleepBuf, 0, 0, 20)
+    }
+  }
+  if (!acquired) throw new Error('Timed out waiting for trust lock')
+  try {
+    return fn()
+  } finally {
+    try { unlinkSync(lockPath) } catch {}
   }
 }
 
@@ -62,12 +92,23 @@ function codexConfigPath(home: string, env: Record<string, string | undefined>):
   return dir ? join(dir, 'config.toml') : join(home, '.codex', 'config.toml')
 }
 
+const PROJECT_HEADER_RE = /^\s*\[projects\.(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\]\s*(?:#.*)?$/
+
+function matchesProjectHeader(line: string, key: string): boolean {
+  const m = PROJECT_HEADER_RE.exec(line)
+  if (!m) return false
+  if (m[1] !== undefined) {
+    try { return JSON.parse(`"${m[1]}"`) === key } catch { return false }
+  }
+  return m[2] === key
+}
+
 /// Adds or updates only the `[projects."<key>"]` section, preserving comments and other keys.
 export function setCodexProjectTrust(text: string, key: string): string {
   const quoted = JSON.stringify(key)
   const header = `[projects.${quoted}]`
   const lines = text.split('\n')
-  const start = lines.findIndex((line) => line.trim() === header)
+  const start = lines.findIndex((line) => matchesProjectHeader(line, key))
   if (start === -1) {
     const prefix = text.length && !text.endsWith('\n') ? '\n' : ''
     return `${text}${prefix}${text.length ? '\n' : ''}${header}\ntrust_level = "trusted"\n`
@@ -105,11 +146,12 @@ export function ensureProjectTrust(
 ): TrustResult {
   const warnings: string[] = []
   const key = trustKeyFor(cwd)
+  const lockDir = env.PERCH_HOME?.trim() || join(home, '.perch')
   if (agent === 'claude') {
-    ensureClaudeTrust(home, env, key)
+    withTrustLock(lockDir, () => ensureClaudeTrust(home, env, key))
   } else if (agent === 'codex') {
     try {
-      ensureCodexTrust(home, env, key)
+      withTrustLock(lockDir, () => ensureCodexTrust(home, env, key))
     } catch (e) {
       warnings.push(`Could not seed Codex trust: ${e instanceof Error ? e.message : String(e)}`)
     }

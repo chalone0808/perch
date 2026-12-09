@@ -808,11 +808,12 @@ export class Watcher {
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
     const anchorStarted = anchor?.started ?? existing?.anchor_started ?? null
+    const phoneOwned = existing?.phone_owned ?? 0
     this.db.run(
       `insert or replace into sessions
         (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned)
         values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?)`,
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, 0],
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned],
     )
     this.emit('session_start', session_id, {
       cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,

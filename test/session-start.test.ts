@@ -25,19 +25,21 @@ describe('session-start config and paths', () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
-  test('rejects a symlink escape', () => {
+  test('rejects a symlink escape and a dangling symlink', () => {
     const root = temp('perch-root-')
     const outside = temp('perch-outside-')
     try {
       symlinkSync(outside, join(root, 'escape'))
-      expect(() => resolveSessionTarget(root, 'escape')).toThrow()
+      expect(() => resolveSessionTarget(root, 'escape')).toThrow('symbolic link')
+      symlinkSync(join(outside, 'does-not-exist'), join(root, 'dangling'))
+      expect(() => resolveSessionTarget(root, 'dangling')).toThrow('symbolic link')
     } finally {
       rmSync(root, { recursive: true, force: true })
       rmSync(outside, { recursive: true, force: true })
     }
   })
 
-  test('per-agent roots override the global root and advertise labels only', () => {
+  test('per-agent roots override the global root and advertise agents without path labels', () => {
     const home = temp('perch-home-')
     try {
       writeStartConfig(home, {
@@ -49,7 +51,7 @@ describe('session-start config and paths', () => {
       expect(effectiveRoot(config, 'claude')).toBe('/tmp/global')
       expect(effectiveRoot(config, 'codex')).toBe('/tmp/codex')
       expect(startAdvertisement(config)).toEqual({
-        enabled: true, agents: ['claude', 'codex', 'agy'], default_label: 'global',
+        enabled: true, agents: ['claude', 'codex', 'agy'],
       })
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
@@ -79,6 +81,19 @@ describe('agent trust seeding', () => {
     expect(out).toContain('[projects."/tmp/a\\"b"]')
     expect(out).toContain('trust_level = "trusted"')
   })
+
+  test('Codex TOML trust updates commented and single-quoted headers without duplicating', () => {
+    const commented = '[projects."/tmp/demo"] # inline note\ntrust_level = "untrusted"\n'
+    const out1 = setCodexProjectTrust(commented, '/tmp/demo')
+    expect(out1.match(/\[projects\./g)?.length).toBe(1)
+    expect(out1).toContain('trust_level = "trusted"')
+
+    const literal = "[projects.'/tmp/demo']\nfoo = 1\n"
+    const out2 = setCodexProjectTrust(literal, '/tmp/demo')
+    expect(out2.match(/\[projects\./g)?.length).toBe(1)
+    expect(out2).toContain('trust_level = "trusted"')
+    expect(out2).toContain('foo = 1')
+  })
 })
 
 describe('watcher start/end flow', () => {
@@ -101,6 +116,10 @@ describe('watcher start/end flow', () => {
       expect(result?.body).toMatchObject({ ref: 'r1', ok: true, session_id: 's1', cwd: target })
       expect((w.db.query('select phone_owned from sessions where id = ?').get('s1') as any).phone_owned).toBe(1)
       w.away = false
+      expect(w.canDrive('s1')).toBe(true)
+      // Re-firing SessionStart (e.g. /compact) preserves phone_owned.
+      w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '4321.sock'), agent: 'claude', source: 'compact' })
+      expect((w.db.query('select phone_owned from sessions where id = ?').get('s1') as any).phone_owned).toBe(1)
       expect(w.canDrive('s1')).toBe(true)
     } finally {
       rmSync(home, { recursive: true, force: true })
