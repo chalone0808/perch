@@ -21,8 +21,10 @@ const adapter = resolveHookAdapter(adapterName, process.env)
 const antigravityTool = event === 'tool' && (adapter.id === 'antigravity' || adapter.id === 'agy')
 const failClosed = () => {
   if (!antigravityTool) return
-  const out = adapter.formatPermissionOutput(null, { event, raw: {}, env: process.env })
-  if (out) console.log(JSON.stringify(out))
+  try {
+    const out = adapter.formatPermissionOutput(null, { event, raw: {}, env: process.env })
+    if (out) console.log(JSON.stringify(out))
+  } catch {}
 }
 if (existsSync(`${HOME}/paused`)) { failClosed(); process.exit(0) } // pause switch: touch ~/.perch/paused
 
