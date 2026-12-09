@@ -858,7 +858,9 @@ export class Watcher {
     this.setActive(session_id, true) // a submitted prompt starts a turn
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
     this.refreshCommands(session_id, cwd)
-    const i = this.typed.findIndex((t) => t.text === text && Date.now() - t.at < 30 * 60_000)
+    const cleanPrompt = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
+    const i = this.typed.findIndex((t) => Date.now() - t.at < 30 * 60_000 &&
+      (t.text === text || cleanPrompt(t.text) === cleanPrompt(text)))
     if (i >= 0) {
       this.typed.splice(i, 1) // this one came from the phone
       const now = Date.now()

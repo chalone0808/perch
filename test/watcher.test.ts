@@ -269,7 +269,7 @@ test('agy prompts are delivered when the prompt hook confirms them', async () =>
   w.receive(msg('presence', { away: true }, null as any))
   w.receive(msg('prompt', { text: 'hello agy' }))
   await Bun.sleep(50)
-  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'hello agy', keys: '/tmp/k.sock' })
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: '<USER_REQUEST>hello agy</USER_REQUEST>', keys: '/tmp/k.sock' })
   await Bun.sleep(400)
   const types = out(w).map((m) => m.type)
   expect(types).toContain('delivered')
