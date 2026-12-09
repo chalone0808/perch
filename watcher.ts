@@ -1219,8 +1219,10 @@ export class Watcher {
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
     if (!(await this.type(session, [paste(text), '\r']))) {
-      const row = this.db.query('select keys, agent_desktop from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number } | null
-      return fail(row && row.keys === null && row.agent_desktop === 1 ? 'desktop session does not accept typed prompts' : 'session ended')
+      const row = this.db.query('select keys, agent_desktop, ended from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number; ended: number } | null
+      return fail(row && row.ended === 0 && row.keys === null && row.agent_desktop === 1
+        ? 'desktop session does not accept typed prompts'
+        : 'session ended')
     }
     if (!typedShell && path && !(await this.accepted(path, from, text, shellPrefixes))) {
       await this.type(session, ['\r'])
