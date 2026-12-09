@@ -230,7 +230,8 @@ export const agyAdapter: AgentAdapter = {
         // A phone-created folder is attached explicitly so its workspace customizations load.
         ...(opts.cwd && phoneStart ? ['--add-dir', opts.cwd] : []),
         // agy only starts a conversation, and therefore fires SessionStart, with an initial prompt.
-        ...(opts.initialPrompt && phoneStart ? ['-i', opts.initialPrompt] : []),
+        // The equals form keeps a prompt starting with `-` from being parsed as another flag.
+        ...(opts.initialPrompt && phoneStart ? [`--prompt-interactive=${opts.initialPrompt}`] : []),
         ...opts.args,
       ],
       env: {

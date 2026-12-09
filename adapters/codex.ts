@@ -192,9 +192,10 @@ export const codexAdapter: AgentAdapter = {
     this.installHooks!(opts)
     return {
       bin: 'codex',
-      // Codex starts a thread, and fires SessionStart, only once it has a prompt.
+      // Codex starts a thread, and fires SessionStart, only once it has a prompt. `--` keeps a
+      // prompt starting with `-` from being parsed as another flag.
       args: opts.initialPrompt && process.env.PERCH_START_REF
-        ? [...opts.args, opts.initialPrompt]
+        ? [...opts.args, '--', opts.initialPrompt]
         : opts.args,
       env: {
         ...process.env,

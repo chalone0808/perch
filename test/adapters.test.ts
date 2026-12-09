@@ -528,9 +528,14 @@ describe('phone-started launch args', () => {
 
       process.env.PERCH_START_REF = 'ref-1'
       expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
-        .toEqual(['--model', 'x', 'hello'])
+        .toEqual(['--model', 'x', '--', 'hello'])
       expect(agyAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
-        .toEqual(['--add-dir', '/work', '-i', 'hello', '--model', 'x'])
+        .toEqual(['--add-dir', '/work', '--prompt-interactive=hello', '--model', 'x'])
+      // A prompt starting with `-` must stay a prompt for both agents.
+      expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: '--help' }).args)
+        .toEqual(['--model', 'x', '--', '--help'])
+      expect(agyAdapter.buildLaunchSpec!({ ...base, initialPrompt: '--help' }).args)
+        .toEqual(['--add-dir', '/work', '--prompt-interactive=--help', '--model', 'x'])
     } finally {
       delete process.env.PERCH_START_REF
       rmSync(home, { recursive: true, force: true })
