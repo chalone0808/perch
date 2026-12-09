@@ -2,7 +2,8 @@
 // Agent hook entry: `bun hook.ts [--adapter <claude|codex|agy|antigravity>] <start|stop|prompt|tool|result|end|permission>`
 // Hook JSON arrives on stdin. Rule: never break the agent. Any failure → exit 0 with no output.
 import { existsSync, openSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { basename } from 'node:path'
 import { HOME, SOCK } from './watcher'
 import { resolveHookAdapter } from './adapters'
 
@@ -85,6 +86,27 @@ async function requestPermission(req: {
   return (await call('/hook/permission', req, { timeout: 0 })).decision ?? null
 }
 
+/// A stable process anchor for a desktop session. Hook processes are short-lived; walk up past
+/// shells/runtimes to the app process and record its start time too, so PID reuse is detectable.
+function processAnchor(): { pid: number; started: string } | null {
+  const skip = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'bun', 'node', 'perch', 'hook.ts'])
+  let pid = process.ppid
+  for (let depth = 0; depth < 5 && pid > 1; depth++) {
+    const ppid = spawnSync('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' })
+    if (ppid.status !== 0) return null
+    const started = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
+    const comm = spawnSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8' })
+    if (started.status !== 0 || comm.status !== 0) return null
+    const name = basename(comm.stdout.trim())
+    const lstart = started.stdout.trim()
+    if (name && !skip.has(name)) return lstart ? { pid, started: lstart } : null
+    const parent = Number(ppid.stdout.trim())
+    if (!Number.isInteger(parent) || parent <= 1 || parent === pid) return null
+    pid = parent
+  }
+  return null
+}
+
 async function ensureWatcher() {
   try { return await call('/status') } catch {}
   const log = openSync(`${HOME}/watcher.log`, 'a')
@@ -118,6 +140,7 @@ try {
         source: payload.source,
         agent: payload.agent,
         agent_desktop: payload.agent_desktop,
+        ...(payload.agent_desktop ? { anchor: processAnchor() } : {}),
       })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break

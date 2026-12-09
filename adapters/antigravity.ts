@@ -225,7 +225,8 @@ export const agyAdapter: AgentAdapter = {
     installAntigravityHooks(opts)
     return {
       bin: 'agy',
-      args: opts.args,
+      // A phone-created folder is attached explicitly so its workspace customizations load.
+      args: opts.cwd && process.env.PERCH_START_REF ? ['--add-dir', opts.cwd, ...opts.args] : opts.args,
       env: {
         ...process.env,
         PERCH_KEYS: opts.keysSock,

@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, unlinkSync, chmodS
 import { hostname, homedir, networkInterfaces } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
   Keys, E2E_VERSION, fingerprint, isPub,
   directRequestProof, directResponseProof, sameProof,
@@ -15,6 +15,12 @@ import {
 } from './e2e'
 import { relayFetch } from './net'
 import { getAdapter } from './adapters'
+import {
+  START_AGENTS, effectiveRoot, normalizeStartConfig, readStartConfig,
+  resolveSessionTarget, startAdvertisement, validateSessionName, writeStartConfig,
+  type StartAgent, type StartConfig,
+} from './session-start'
+import { ensureProjectTrust } from './trust'
 import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
@@ -409,6 +415,18 @@ export function hasLocalPhones(dbPath = `${HOME}/perch.db`): boolean {
   } finally { db.close() }
 }
 
+type PendingStart = {
+  ref: string
+  agent: StartAgent
+  cwd: string
+  keysSock: string
+  pid: number
+  deadline: number
+  warnings: string[]
+  prompt?: string
+  timer: ReturnType<typeof setTimeout>
+}
+
 export class Watcher {
   db: Database
   // sessions where a permission dialog may be open in the terminal with no phone request behind it
@@ -502,6 +520,24 @@ export class Watcher {
   confirmed: { session: string; text: string; at: number }[] = []
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
+  /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
+  /// keys socket, and screen bridge; it survives a watcher restart.
+  spawnSession = (agent: StartAgent, cwd: string, ref: string): ChildProcess => {
+    const dir = join(this.home, 'logs')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const logPath = join(dir, `start-${ref.replace(/[^A-Za-z0-9_-]/g, '_')}.log`)
+    const log = openSync(logPath, 'a')
+    chmodSync(logPath, 0o600)
+    const child = spawn(process.execPath, [join(import.meta.dir, 'perch.ts'), agent], {
+      cwd,
+      detached: true,
+      stdio: ['ignore', log, log],
+      env: { ...process.env, PERCH_START_REF: ref },
+    })
+    child.unref()
+    try { closeSync(log) } catch {}
+    return child
+  }
   // The phone's terminal-menu bridge. `perch claude` serves its visible screen on the same
   // private socket; tests stub this with a canned snapshot.
   screen = async (sock: string): Promise<ScreenSnapshot | null> => {
@@ -529,6 +565,12 @@ export class Watcher {
   // Desktop agents have no launcher socket to watch. This is only a long cleanup backstop; the
   // phone soft-hides inactive chats, and a killed desktop app is detected by its process anchor.
   desktopCleanupMs = 90 * 24 * 3600_000
+  // Phone-initiated CLI sessions. One in-flight start at a time avoids hook-file races.
+  startTimeoutMs = 20_000
+  maxPendingStarts = 1
+  maxPhoneSessions = 8
+  startTimes: number[] = []
+  pendingStarts = new Map<string, PendingStart>()
 
   constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
@@ -537,7 +579,7 @@ export class Watcher {
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -572,6 +614,10 @@ export class Watcher {
       this.db.run('alter table sessions add column ended integer not null default 0')
       this.db.run('update sessions set ended = 1 where keys is null')
     }
+    if (!sessionCols.has('anchor_pid')) this.db.run('alter table sessions add column anchor_pid integer')
+    if (!sessionCols.has('anchor_started')) this.db.run('alter table sessions add column anchor_started text')
+    if (!sessionCols.has('anchor_missing_since')) this.db.run('alter table sessions add column anchor_missing_since text')
+    if (!sessionCols.has('phone_owned')) this.db.run('alter table sessions add column phone_owned integer not null default 0')
 
     let directId = this.get('direct_id')
     if (!directId) {
@@ -733,9 +779,9 @@ export class Watcher {
 
   // ---- called by hooks ----
 
-  sessionStart({ session_id, cwd, keys, transcript, source, agent, agent_desktop }: {
+  sessionStart({ session_id, cwd, keys, transcript, source, agent, agent_desktop, anchor }: {
     session_id: string; cwd: string; keys: string | null; transcript?: string | null; source?: string
-    agent?: string; agent_desktop?: boolean
+    agent?: string; agent_desktop?: boolean; anchor?: { pid: number; started: string } | null
   }) {
     this.claim(session_id, keys)
     this.clearLatePoll(session_id)
@@ -756,18 +802,23 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
+    const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
+    const anchorStarted = anchor?.started ?? existing?.anchor_started ?? null
     this.db.run(
-      'insert or replace into sessions (id, cwd, keys, updated, agent, agent_desktop, ended) values (?, ?, ?, ?, ?, ?, 0)',
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0],
+      `insert or replace into sessions
+        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned)
+        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?)`,
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, 0],
     )
     this.emit('session_start', session_id, {
       cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
     })
     this.refreshCommands(session_id, cwd, true)
+    this.resolvePendingStart(keys, session_id, cwd)
   }
 
   // One `perch claude` terminal runs one conversation at a time. `/resume` (or `/clear`) switches
@@ -797,10 +848,34 @@ export class Watcher {
       else if (current.get(r.keys) !== r.id) this.end(r.id, 'replaced')
     }
     const cutoff = new Date(Date.now() - this.desktopCleanupMs).toISOString()
-    const idle = this.db.query(
-      `select id from sessions where ended = 0 and keys is null and agent_desktop = 1 and updated < ?`,
-    ).all(cutoff) as { id: string }[]
-    for (const r of idle) this.end(r.id, 'stale_cleanup')
+    const desktop = this.db.query(
+      `select id, anchor_pid, anchor_started, anchor_missing_since, updated
+         from sessions where ended = 0 and keys is null and agent_desktop = 1`,
+    ).all() as { id: string; anchor_pid: number | null; anchor_started: string | null; anchor_missing_since: string | null; updated: string | null }[]
+    const now = Date.now()
+    for (const r of desktop) {
+      if (r.anchor_pid && r.anchor_started) {
+        if (this.anchorAlive(r.anchor_pid, r.anchor_started)) {
+          if (r.anchor_missing_since) {
+            this.db.run('update sessions set anchor_missing_since = null where id = ?', [r.id])
+          }
+          continue // an alive app keeps the chat, however idle it looks
+        }
+        if (!r.anchor_missing_since) {
+          this.db.run('update sessions set anchor_missing_since = ? where id = ?', [new Date(now).toISOString(), r.id])
+        } else if (now - Date.parse(r.anchor_missing_since) >= 120_000) {
+          this.end(r.id, 'app_gone')
+        }
+        continue
+      }
+      if (r.updated && r.updated < cutoff) this.end(r.id, 'stale_cleanup')
+    }
+  }
+
+  /// PID plus process start time, so a reused PID is not mistaken for the desktop app.
+  anchorAlive = (pid: number, started: string): boolean => {
+    const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
+    return out.status === 0 && out.stdout.trim() === started.trim()
   }
 
   // SessionEnd hook. Only the terminal that owns the session may end it: a hook from another
@@ -1068,6 +1143,159 @@ export class Watcher {
     }
   }
 
+  startCapability() {
+    try { return startAdvertisement(readStartConfig(this.home)) } catch { return null }
+  }
+
+  private emitStartResult(ref: string, ok: boolean, session_id: string | null, body: Record<string, unknown> = {}) {
+    this.emit('start_session_result', session_id, { ref, ok, ...body })
+  }
+
+  private emitConfigResult(ref: string, ok: boolean, body: Record<string, unknown> = {}) {
+    this.emit('start_config_result', null, { ref, ok, ...body })
+  }
+
+  private resolvePendingStart(keys: string | null, session_id: string, cwd: string) {
+    if (!keys) return
+    const pending = [...this.pendingStarts.values()].find((p) => p.keysSock === keys)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pendingStarts.delete(pending.ref)
+    this.db.run('update sessions set phone_owned = 1 where id = ?', [session_id])
+    this.emitStartResult(pending.ref, true, session_id, {
+      session_id, cwd, agent: pending.agent, warnings: pending.warnings,
+    })
+    if (pending.prompt) {
+      const id = `${pending.ref}:prompt`
+      this.db.run(
+        'insert or ignore into inbox values (?, ?, ?, ?, ?)',
+        [id, session_id, 'prompt', JSON.stringify({ text: pending.prompt }), 'queued'],
+      )
+      void this.flush(session_id)
+    }
+  }
+
+  private failPendingStart(ref: string, error: string) {
+    const pending = this.pendingStarts.get(ref)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pendingStarts.delete(ref)
+    try { process.kill(pending.pid, 'SIGTERM') } catch {}
+    this.emitStartResult(ref, false, null, { error })
+  }
+
+  /// Phone → laptop: create and launch a CLI agent under the configured root.
+  async startSession(m: Msg) {
+    const body = m.body ?? {}
+    const ref = typeof body.ref === 'string' && body.ref.length <= 64 ? body.ref : m.id
+    const fail = (error: string) => this.emitStartResult(ref, false, null, { error })
+    const agent = typeof body.agent === 'string' ? body.agent : ''
+    if (!(START_AGENTS as readonly string[]).includes(agent)) return fail('This agent cannot be started from the phone.')
+    if (this.pendingStarts.size >= this.maxPendingStarts) return fail('Another session is already starting on this computer.')
+    const now = Date.now()
+    this.startTimes = this.startTimes.filter((t) => now - t < 60_000)
+    if (this.startTimes.length >= 5) return fail('Too many session starts; wait a minute and try again.')
+    const owned = (this.db.query(
+      'select count(*) n from sessions where phone_owned = 1 and ended = 0',
+    ).get() as { n: number }).n
+    if (owned >= this.maxPhoneSessions) return fail('This computer already has the maximum number of phone-started sessions.')
+
+    let config: StartConfig
+    try { config = readStartConfig(this.home) } catch (e) {
+      return fail(`Session start config is invalid: ${e instanceof Error ? e.message : String(e)}`)
+    }
+    if (!config.enabled) return fail('Remote session start is not enabled on this computer.')
+    const root = effectiveRoot(config, agent)
+    if (!root) return fail(`No session root is configured for ${agent} on this computer.`)
+
+    let name = ''
+    try { name = validateSessionName(body.name) } catch (e) {
+      return fail(e instanceof Error ? e.message : 'Invalid session name.')
+    }
+    let cwd = ''
+    try { cwd = resolveSessionTarget(root, name) } catch (e) {
+      return fail(e instanceof Error ? e.message : 'Could not create the session folder.')
+    }
+    let warnings: string[] = []
+    try {
+      warnings = ensureProjectTrust(agent as StartAgent, cwd, this.home).warnings
+    } catch (e) {
+      return fail(`Could not prepare ${agent} trust for this folder: ${e instanceof Error ? e.message : String(e)}`)
+    }
+
+    let child: ChildProcess
+    try {
+      child = this.spawnSession(agent as StartAgent, cwd, ref)
+    } catch (e) {
+      return fail(`Could not start ${agent}: ${e instanceof Error ? e.message : String(e)}`)
+    }
+    const pid = child.pid
+    if (!pid) return fail(`Could not start ${agent}.`)
+    const keysSock = join(this.home, 'keys', `${pid}.sock`)
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+    const timer = setTimeout(() => this.failPendingStart(ref, 'Timed out waiting for the agent to start.'), this.startTimeoutMs)
+    timer.unref?.()
+    this.pendingStarts.set(ref, {
+      ref, agent: agent as StartAgent, cwd, keysSock, pid, deadline: now + this.startTimeoutMs,
+      warnings, timer, ...(prompt ? { prompt } : {}),
+    })
+    this.startTimes.push(now)
+    child.once('exit', (code) => {
+      if (this.pendingStarts.has(ref)) {
+        this.failPendingStart(ref, `The agent exited before starting (${code ?? 'signal'}).`)
+      }
+    })
+  }
+
+  private sendStartConfig(m: Msg) {
+    const ref = typeof m.body?.ref === 'string' ? m.body.ref : m.id
+    try {
+      const config = readStartConfig(this.home)
+      this.emit('start_config', null, {
+        ref, ok: true, enabled: config.enabled, root: config.root, agents: config.agents,
+      })
+    } catch (e) {
+      this.emit('start_config', null, { ref, ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
+  private setStartConfig(m: Msg) {
+    const ref = typeof m.body?.ref === 'string' ? m.body.ref : m.id
+    try {
+      const next = normalizeStartConfig(m.body?.config ?? m.body)
+      writeStartConfig(this.home, next)
+      this.emitConfigResult(ref, true)
+    } catch (e) {
+      this.emitConfigResult(ref, false, { error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
+  private async endLauncher(sock: string): Promise<boolean> {
+    try {
+      const res = await fetch('http://perch/end', { unix: sock, method: 'POST' })
+      return res.ok
+    } catch { return false }
+  }
+
+  async endFromPhone(session_id: string, m: Msg) {
+    const ref = typeof m.body?.ref === 'string' ? m.body.ref : m.id
+    const row = this.db.query(
+      'select keys, agent_desktop, phone_owned, ended from sessions where id = ?',
+    ).get(session_id) as { keys: string | null; agent_desktop: number; phone_owned: number; ended: number } | null
+    const fail = (error: string) => this.emit('end_session_result', session_id, { ref, ok: false, error })
+    if (!row) return fail('This session no longer exists.')
+    if (row.ended) return this.emit('end_session_result', session_id, { ref, ok: true })
+    if (row.agent_desktop === 1) return fail('Desktop sessions cannot be ended from the phone; quit the app on the computer.')
+    if (!this.away && row.phone_owned !== 1) return fail('Switch to Away to end a session started on the computer.')
+    let warning: string | undefined
+    if (row.keys) {
+      const stopped = await this.endLauncher(row.keys)
+      if (!stopped) warning = 'The terminal did not confirm; the session will end on the next reconcile.'
+    }
+    this.end(session_id, 'ended_from_phone')
+    this.emit('end_session_result', session_id, { ref, ok: true, ...(warning ? { warning } : {}) })
+  }
+
   // ---- called for every message from the phone (via server sync, or `perch send`) ----
 
   receive(m: Msg) {
@@ -1075,8 +1303,13 @@ export class Watcher {
       m.id, m.session_id ?? null, m.type, JSON.stringify(m.body), 'done',
     ]).changes
     if (!fresh) return // at-least-once delivery: drop repeats
+    if (m.type === 'start_session') return void this.startSession(m)
+    if (m.type === 'get_start_config') return this.sendStartConfig(m)
+    if (m.type === 'set_start_config') return void this.setStartConfig(m)
     const s = m.session_id!
     switch (m.type) {
+      case 'end_session':
+        return void this.endFromPhone(s, m)
       case 'prompt':
         // A question or approval cannot be answered by a chat message. Hold the message until
         // Claude finishes the turn; by then any dialog was answered at the terminal or on the
@@ -1200,7 +1433,9 @@ export class Watcher {
     const approval = this.db.query(
       'select 1 from pending_perms where session_id = ? and decision is null and expired = 0 limit 1',
     ).get(session)
-    return this.away && !approval && !this.modal.has(session) && !this.blocked.has(session) &&
+    const owned = (this.db.query('select phone_owned from sessions where id = ?').get(session) as
+      { phone_owned: number } | null)?.phone_owned === 1
+    return (this.away || owned) && !approval && !this.modal.has(session) && !this.blocked.has(session) &&
       ![...this.perms.values()].some((p) => p.session === session)
   }
 
@@ -1653,7 +1888,7 @@ export class Watcher {
         const res = await relayFetch(`${cfg.server}/v1/sync`, {
           method: 'POST',
           headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ machine: cfg.machine ?? hostname(), pubkey: keys.pub, e2e: E2E_VERSION, version: VERSION, protocol: PROTOCOL, ...(this.clientUpdate ? { update: this.clientUpdate } : {}), after: Number(this.get('cursor') ?? 0), ...(cursorToken ? { cursor_token: cursorToken } : {}), outbox, wait: polling ? 25 : 0, direct }),
+          body: JSON.stringify({ machine: cfg.machine ?? hostname(), pubkey: keys.pub, e2e: E2E_VERSION, version: VERSION, protocol: PROTOCOL, ...(this.clientUpdate ? { update: this.clientUpdate } : {}), ...(this.startCapability() ? { session_start: this.startCapability() } : {}), after: Number(this.get('cursor') ?? 0), ...(cursorToken ? { cursor_token: cursorToken } : {}), outbox, wait: polling ? 25 : 0, direct }),
           signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(40_000)]),
         })
         if (!res.ok) throw new Error(`sync HTTP ${res.status}`)
@@ -1715,7 +1950,10 @@ export class Watcher {
 export type DirectAddr = { host: string; network: 'lan' | 'tailscale' }
 export type DirectInfo = { port: number; addrs: DirectAddr[] }
 
-const DIRECT_TYPES = new Set(['prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys'])
+const DIRECT_TYPES = new Set([
+  'prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys',
+  'start_session', 'end_session', 'get_start_config', 'set_start_config',
+])
 
 /// Private IPv4 addresses a phone can reach directly. Loopback, link-local and public addresses
 /// are never advertised.
@@ -1830,6 +2068,7 @@ export function directHandler(
     version: VERSION,
     e2e: E2E_VERSION,
     ...(w.clientUpdate ? { update: w.clientUpdate } : {}),
+    ...(w.startCapability() ? { session_start: w.startCapability() } : {}),
   })
 
   return async (req: Request, peer: string | null): Promise<Response> => {
@@ -1858,6 +2097,7 @@ export function directHandler(
         e2e: E2E_VERSION,
         pairing: w.hasActivePairCode(nowMs),
         fingerprint: fingerprint(opts.keys.pub),
+        ...(w.startCapability() ? { session_start: w.startCapability() } : {}),
       })
     }
 

@@ -1,0 +1,146 @@
+import { describe, expect, test } from 'bun:test'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  effectiveRoot, readStartConfig, resolveSessionTarget, startAdvertisement, validateSessionName,
+  writeStartConfig,
+} from '../session-start'
+import { ensureProjectTrust, setCodexProjectTrust } from '../trust'
+import { Watcher } from '../watcher'
+
+const temp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix))
+
+describe('session-start config and paths', () => {
+  test('validates names and creates <root>/<name> without escaping the root', () => {
+    const root = temp('perch-root-')
+    try {
+      expect(validateSessionName('demo')).toBe('demo')
+      expect(() => validateSessionName('../x')).toThrow()
+      expect(() => validateSessionName('a/b')).toThrow()
+      expect(() => validateSessionName('.')).toThrow()
+      const target = resolveSessionTarget(root, 'demo')
+      expect(target).toBe(join(realpath(root), 'demo'))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test('rejects a symlink escape', () => {
+    const root = temp('perch-root-')
+    const outside = temp('perch-outside-')
+    try {
+      symlinkSync(outside, join(root, 'escape'))
+      expect(() => resolveSessionTarget(root, 'escape')).toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  test('per-agent roots override the global root and advertise labels only', () => {
+    const home = temp('perch-home-')
+    try {
+      writeStartConfig(home, {
+        enabled: true,
+        root: '/tmp/global',
+        agents: { codex: '/tmp/codex' },
+      })
+      const config = readStartConfig(home)
+      expect(effectiveRoot(config, 'claude')).toBe('/tmp/global')
+      expect(effectiveRoot(config, 'codex')).toBe('/tmp/codex')
+      expect(startAdvertisement(config)).toEqual({
+        enabled: true, agents: ['claude', 'codex', 'agy'], default_label: 'global',
+      })
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+})
+
+describe('agent trust seeding', () => {
+  test('Claude gets the repo/folder trust key and preserves other projects', () => {
+    const home = temp('perch-home-')
+    const project = temp('perch-project-')
+    try {
+      writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { '/keep': { x: 1 } } }))
+      const result = ensureProjectTrust('claude', project, home, {})
+      expect(result.warnings).toEqual([])
+      const data = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'))
+      expect(data.projects[realpath(project)].hasTrustDialogAccepted).toBe(true)
+      expect(data.projects['/keep']).toEqual({ x: 1 })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+      rmSync(project, { recursive: true, force: true })
+    }
+  })
+
+  test('Codex TOML trust is section-scoped and preserves comments', () => {
+    const input = '# keep\n[features]\ncodex_hooks = true\n'
+    const out = setCodexProjectTrust(input, '/tmp/a"b')
+    expect(out).toContain('# keep')
+    expect(out).toContain('[projects."/tmp/a\\"b"]')
+    expect(out).toContain('trust_level = "trusted"')
+  })
+})
+
+describe('watcher start/end flow', () => {
+  test('correlates a detached start with SessionStart and enables phone typing', () => {
+    const home = temp('perch-home-')
+    const root = temp('perch-root-')
+    try {
+      writeStartConfig(home, { enabled: true, root, agents: {} })
+      const w = new Watcher(':memory:', { home })
+      const child = new EventEmitter() as any
+      child.pid = 4321
+      w.spawnSession = () => child
+      w.receive({
+        id: 'm1', type: 'start_session', session_id: null, ts: '',
+        body: { ref: 'r1', agent: 'claude', name: 'demo' },
+      } as any)
+      const target = join(realpath(root), 'demo')
+      w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '4321.sock'), agent: 'claude' })
+      const result = out(w).find((m) => m.type === 'start_session_result')
+      expect(result?.body).toMatchObject({ ref: 'r1', ok: true, session_id: 's1', cwd: target })
+      expect((w.db.query('select phone_owned from sessions where id = ?').get('s1') as any).phone_owned).toBe(1)
+      w.away = false
+      expect(w.canDrive('s1')).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('phone End ends a phone-owned session', async () => {
+    const home = temp('perch-home-')
+    try {
+      const w = new Watcher(':memory:', { home })
+      w.sessionStart({ session_id: 's1', cwd: '/x', keys: null, agent: 'claude' })
+      w.db.run('update sessions set phone_owned = 1 where id = ?', ['s1'])
+      w.away = false
+      await w.endFromPhone('s1', { id: 'e1', type: 'end_session', session_id: 's1', ts: '', body: { ref: 'r1' } } as any)
+      expect(out(w).find((m) => m.type === 'end_session_result')?.body).toMatchObject({ ref: 'r1', ok: true })
+      expect(out(w).map((m) => m.type)).toContain('session_end')
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+
+  test('a dead desktop anchor ends after a grace period; an alive one keeps the chat', () => {
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({
+      session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true,
+      anchor: { pid: 99, started: 'today' },
+    })
+    w.anchorAlive = () => true
+    w.reconcile()
+    expect(out(w).map((m) => m.type)).not.toContain('session_end')
+
+    w.anchorAlive = () => false
+    w.reconcile()
+    expect(out(w).map((m) => m.type)).not.toContain('session_end')
+    w.db.run(`update sessions set anchor_missing_since = ? where id = 'desk'`, [new Date(Date.now() - 130_000).toISOString()])
+    w.reconcile()
+    const ended = out(w).find((m) => m.type === 'session_end')
+    expect(ended?.body.reason).toBe('app_gone')
+  })
+})
+
+const out = (w: Watcher) => (w.db.query('select json from outbox order by seq').all() as { json: string }[]).map((r) => JSON.parse(r.json))
+const HOME = temp('perch-home-')
+function realpath(path: string): string { return realpathSync(path) }

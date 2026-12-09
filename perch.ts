@@ -22,6 +22,10 @@ import { relayFetch } from './net'
 import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
 import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, codexHooksHint, type AgentAdapter } from './adapters'
+import {
+  START_AGENTS, startAdvertisement, startConfigPath, readStartConfig, writeStartConfig,
+  type StartAgent,
+} from './session-start'
 
 const [cmd, ...args] = process.argv.slice(2)
 // How long a phone approval stays answerable. Seven days by default; override with
@@ -55,6 +59,9 @@ switch (cmd) {
     break
   case 'antigravity':
     await handleAdapterCommand(antigravityAdapter, args)
+    break
+  case 'config':
+    configCommand(args)
     break
   case 'restart':
     if (!(await restartWatcher())) process.exit(1)
@@ -253,6 +260,43 @@ switch (cmd) {
     process.exit(1)
 }
 
+function configCommand(cmdArgs: string[]) {
+  const [sub, ...rest] = cmdArgs
+  try {
+    if (sub === 'show') {
+      const config = readStartConfig(HOME)
+      console.log(JSON.stringify({ file: startConfigPath(HOME), config, capability: startAdvertisement(config) }, null, 2))
+      return
+    }
+    if (sub === 'start') {
+      const value = rest[0]
+      if (value !== 'on' && value !== 'off') throw new Error('usage: perch config start on|off')
+      const config = readStartConfig(HOME)
+      config.enabled = value === 'on'
+      writeStartConfig(HOME, config)
+      console.log(`remote session start ${config.enabled ? 'enabled' : 'disabled'}`)
+      return
+    }
+    if (sub === 'root') {
+      const agentIndex = rest.indexOf('--agent')
+      const agent = agentIndex >= 0 ? rest[agentIndex + 1] : undefined
+      const dir = rest.filter((_, i) => agentIndex < 0 || (i !== agentIndex && i !== agentIndex + 1))[0]
+      if (!dir) throw new Error('usage: perch config root [--agent claude|codex|agy] <dir>')
+      if (agent && !(START_AGENTS as readonly string[]).includes(agent)) throw new Error(`unknown agent: ${agent}`)
+      const config = readStartConfig(HOME)
+      if (agent) config.agents[agent as StartAgent] = dir
+      else config.root = dir
+      writeStartConfig(HOME, config)
+      console.log(`${agent ?? 'global'} session root set to ${dir}`)
+      return
+    }
+    throw new Error('usage: perch config show | start on|off | root [--agent <agent>] <dir>')
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e))
+    process.exit(1)
+  }
+}
+
 async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
   const sub = cmdArgs[0]
   if (sub === 'uninstall') {
@@ -319,6 +363,7 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
       bunPath: process.execPath,
       hookScriptPath,
       permissionTimeout,
+      cwd: process.cwd(),
     })
   } catch (e) {
     console.error(`${adapter.displayName} hooks not installed: ${e instanceof Error ? e.message : String(e)}`)
@@ -338,16 +383,23 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   const keys = Bun.serve({
     unix: keysSock,
     fetch: async (req) => {
-      if (req.method === 'GET' && new URL(req.url).pathname === '/screen') {
+      const path = new URL(req.url).pathname
+      if (req.method === 'GET' && path === '/screen') {
         return Response.json(view.snapshot())
+      }
+      if (req.method === 'POST' && path === '/end') {
+        try { proc.kill() } catch {}
+        return new Response('ok')
       }
       term.write(await req.text())
       return new Response('ok')
     },
   })
   chmodSync(keysSock, 0o600) // only this user can type into the session
-  if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
-  stdin.on('data', (d) => term.write(d))
+  if (!process.env.PERCH_START_REF && stdin) {
+    if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
+    stdin.on('data', (d) => term.write(d))
+  }
   stdout.on('resize', () => {
     term.resize(stdout.columns, stdout.rows)
     view.resize(stdout.columns, stdout.rows)

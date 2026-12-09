@@ -38,6 +38,32 @@ user-level hooks with `perch codex uninstall` or `perch antigravity uninstall`.
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
 
+## Start from the phone
+
+The phone can start a CLI agent (`claude`, `codex`, or `agy`) on this computer.
+Desktop apps are never started remotely. Configure a folder first:
+
+```sh
+perch config start on                 # allow starts from the paired phone
+perch config root ~/code              # default folder for every agent
+perch config root --agent codex ~/work
+perch config show                     # what the phone sees
+```
+
+Starting a session creates `<root>/<name>` when the folder does not exist and
+runs the agent there. Perch also pre-trusts that folder with the agent: Claude's
+trust dialog must succeed or the start fails; Codex and Antigravity trust
+problems are reported as warnings. Everything stays inside the configured roots:
+names may not contain `/`, may not start with `~` or `-`, and symlink escapes
+are rejected. The phone can read and edit the same roots from
+**Settings → Computers → Remote Start**; edits are sent encrypted, never
+through relay metadata. The command line remains the source of truth and
+`perch config show` reflects phone changes.
+
+A phone-started session stays connected while you are home, so the phone can
+type into it without pressing `perch away`, and it can be ended from
+**Chat Details → End Session**.
+
 ## Client
 
 Install on every computer that runs a supported agent.
@@ -110,6 +136,9 @@ perch direct devices                 # list locally paired phones
 perch direct revoke <name|fp>        # revoke a locally paired phone immediately
 perch direct on|off|status           # enable/disable/inspect direct LAN/Tailscale serving
 perch away|home                      # pause or resume phone notifications
+perch config show                    # remote-start settings the phone sees
+perch config start on|off            # allow or block starts from the phone
+perch config root [--agent <a>] <dir> # default or per-agent session folder
 perch restart                        # reload the watcher
 perch update                         # git pull this client checkout and reload
 perch send <session> <text>          # inject a phone message locally

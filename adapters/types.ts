@@ -30,6 +30,8 @@ export interface NormalizedHookPayload {
   tool_name?: string
   tool_input?: unknown
   reason?: string
+  /// Stable desktop app process captured from the hook's ancestry.
+  anchor?: { pid: number; started: string } | null
 }
 
 export interface NormalizedHookResult {
@@ -74,6 +76,8 @@ export interface InstallHooksOptions extends HookConfigOptions {
 export interface LaunchSpecOptions extends InstallHooksOptions {
   args: string[]
   keysSock: string
+  /// Folder the launcher was started in (a phone-started session's target).
+  cwd?: string
 }
 
 export interface LaunchSpec {
