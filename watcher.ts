@@ -491,6 +491,7 @@ export class Watcher {
   permWaitMs = 60_000
   away: boolean
   home: string // where user-level skills and commands live (tests pass a temp directory)
+  perchHome: string // Perch state: start config, logs, and launcher keys (PERCH_HOME)
   onOutbox = () => {}
   // Direct endpoint state. The listener is absent unless direct is enabled.
   directPort?: number
@@ -525,7 +526,7 @@ export class Watcher {
   /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
   /// keys socket, and screen bridge; it survives a watcher restart.
   spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): ChildProcess => {
-    const dir = join(this.home, 'logs')
+    const dir = join(this.perchHome, 'logs')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const logPath = join(dir, `start-${ref.replace(/[^A-Za-z0-9_-]/g, '_')}.log`)
     const log = openSync(logPath, 'a')
@@ -578,9 +579,10 @@ export class Watcher {
   startTimes: number[] = []
   pendingStarts = new Map<string, PendingStart>()
 
-  constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
+  constructor(path: string, opts: { home?: string; perchHome?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
     this.home = opts.home ?? process.env.HOME ?? homedir()
+    this.perchHome = opts.perchHome ?? opts.home ?? HOME
     this.hasRelayConfig = opts.hasRelayConfig ?? true
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
@@ -1154,7 +1156,7 @@ export class Watcher {
   }
 
   startCapability() {
-    try { return startAdvertisement(readStartConfig(this.home)) } catch { return null }
+    try { return startAdvertisement(readStartConfig(this.perchHome)) } catch { return null }
   }
 
   private emitStartResult(ref: string, ok: boolean, session_id: string | null, body: Record<string, unknown> = {}) {
@@ -1217,7 +1219,7 @@ export class Watcher {
     if (owned >= this.maxPhoneSessions) return fail('This computer already has the maximum number of phone-started sessions.')
 
     let config: StartConfig
-    try { config = readStartConfig(this.home) } catch (e) {
+    try { config = readStartConfig(this.perchHome) } catch (e) {
       return fail(`Session start config is invalid: ${e instanceof Error ? e.message : String(e)}`)
     }
     if (!config.enabled) return fail('Remote session start is not enabled on this computer.')
@@ -1247,7 +1249,7 @@ export class Watcher {
     }
     const pid = child.pid
     if (!pid) return fail(`Could not start ${agent}.`)
-    const keysSock = join(this.home, 'keys', `${pid}.sock`)
+    const keysSock = join(this.perchHome, 'keys', `${pid}.sock`)
     const timer = setTimeout(() => this.failPendingStart(ref, 'Timed out waiting for the agent to start.'), this.startTimeoutMs)
     timer.unref?.()
     this.pendingStarts.set(ref, {
@@ -1266,7 +1268,7 @@ export class Watcher {
   private sendStartConfig(m: Msg) {
     const ref = typeof m.body?.ref === 'string' ? m.body.ref : m.id
     try {
-      const config = readStartConfig(this.home)
+      const config = readStartConfig(this.perchHome)
       this.emit('start_config', null, {
         ref, ok: true, enabled: config.enabled, root: config.root, agents: config.agents,
       })
@@ -1279,7 +1281,7 @@ export class Watcher {
     const ref = typeof m.body?.ref === 'string' ? m.body.ref : m.id
     try {
       const next = normalizeStartConfig(m.body?.config ?? m.body)
-      writeStartConfig(this.home, next)
+      writeStartConfig(this.perchHome, next)
       this.emitConfigResult(ref, true)
     } catch (e) {
       this.emitConfigResult(ref, false, { error: e instanceof Error ? e.message : String(e) })

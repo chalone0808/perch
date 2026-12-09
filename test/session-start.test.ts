@@ -68,6 +68,13 @@ describe('agent trust seeding', () => {
       const data = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'))
       expect(data.projects[realpath(project)].hasTrustDialogAccepted).toBe(true)
       expect(data.projects['/keep']).toEqual({ x: 1 })
+      // A detached first run would otherwise block on the theme picker.
+      expect(data.hasCompletedOnboarding).toBe(true)
+      expect(data.theme).toBe('dark')
+      // An existing theme is preserved.
+      writeFileSync(join(home, '.claude.json'), JSON.stringify({ theme: 'light' }))
+      ensureProjectTrust('claude', project, home, {})
+      expect(JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')).theme).toBe('light')
     } finally {
       rmSync(home, { recursive: true, force: true })
       rmSync(project, { recursive: true, force: true })

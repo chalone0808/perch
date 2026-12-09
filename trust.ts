@@ -78,6 +78,10 @@ function ensureClaudeTrust(home: string, env: Record<string, string | undefined>
     data = JSON.parse(readFileSync(path, 'utf8'))
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${path} is not a JSON object`)
+  // A detached first run blocks on the theme picker before SessionStart. Seed the global onboarding
+  // flags when absent; an existing theme or onboarding choice is never overwritten.
+  if (data.hasCompletedOnboarding !== true) data.hasCompletedOnboarding = true
+  if (typeof data.theme !== 'string' || !data.theme) data.theme = 'dark'
   if (!data.projects || typeof data.projects !== 'object' || Array.isArray(data.projects)) data.projects = {}
   const current = data.projects[key]
   const project = current && typeof current === 'object' && !Array.isArray(current) ? current : {}
