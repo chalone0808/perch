@@ -2,8 +2,9 @@
 
 Perch gives the Perch iOS app a mailbox to coding agents on your computers. It
 is agent-agnostic: the relay only stores and forwards messages, and this client
-supplies the adapter. Claude Code is the adapter included today; other agents can
-be added without changing the relay.
+supplies the adapter. Adapters for Claude Code, Codex, Antigravity CLI (`agy`),
+and Antigravity IDE are included; other agents can be added without changing the
+relay.
 
 The phone and each computer exchange messages through a small relay; message
 bodies are end-to-end encrypted, so the relay stores and forwards sealed
@@ -14,18 +15,30 @@ This repository contains the laptop client. The relay is in the
 
 The client code is at the repository root; its tests are in `test/`.
 
-The client needs [Bun](https://bun.sh) and, for the current adapter, [Claude
-Code](https://claude.com/claude-code) on `PATH`.
+The client needs [Bun](https://bun.sh) and the agent you want to use on `PATH`
+([Claude Code](https://claude.com/claude-code), Codex, or Antigravity).
 
 ## Agents
 
-Claude Code is the only agent adapter included today. The relay and the phone
-side are agent-agnostic; adding another agent means adding a client adapter, not
-changing the relay.
+| Agent | Start | Hooks |
+| --- | --- | --- |
+| Claude Code | `perch claude [flags]` | per-launch `~/.perch/hooks.json` |
+| Codex CLI | `perch codex [args]` | merged into `~/.codex/hooks.json` |
+| Codex Desktop | `perch codex install` | user-level `~/.codex/hooks.json` |
+| Antigravity CLI (`agy`) | `perch agy [args]` | merged into `~/.gemini/config/hooks.json` |
+| Antigravity IDE | `perch antigravity install` | user-level `~/.gemini/config/hooks.json` |
+
+CLI agents run in a Perch PTY so the phone can type messages and drive terminal
+menus. Desktop agents have no PTY: sessions, activity, and approvals appear on
+the phone, but typed prompts are rejected. Remove user-level hooks with
+`perch codex uninstall` or `perch antigravity uninstall`.
+
+The relay and the phone side are agent-agnostic; adding another agent means
+adding a client adapter, not changing the relay.
 
 ## Client
 
-Install on every computer that runs your agent (Claude Code today).
+Install on every computer that runs a supported agent.
 
 ### One-command setup
 
@@ -58,14 +71,18 @@ perch pair https://api.example.com <code>
 ```
 
 This writes `~/.perch/config.json` and reloads a running watcher. Then start
-Claude Code through Perch (the current adapter):
+your agent through Perch:
 
 ```sh
 perch claude [your usual claude flags]
+perch codex [your usual codex args]
+perch agy [your usual agy args]
 ```
 
 `perch claude` writes `~/.perch/hooks.json` and launches Claude with it; it
-does not modify your global Claude settings. The phone can then follow the
+does not modify your global Claude settings. `perch codex` and `perch agy` merge
+Perch's entries into those agents' own hook configs and launch them in the PTY.
+The phone can then follow the
 session and answer permission prompts. Interactive terminal menus such as
 `/rewind` can be driven from the phone's terminal sheet: the launcher serves a
 read-only view of that terminal on its private key socket and accepts only the
@@ -78,6 +95,10 @@ twice, because Esc at an empty prompt reopens `/rewind`.
 ### Client commands
 
 ```sh
+perch claude [args]                  # launch Claude Code with phone hooks
+perch codex [args|install|uninstall] # launch Codex CLI, or install/remove user hooks (also Codex Desktop)
+perch agy [args|install|uninstall]   # launch Antigravity CLI, or install/remove its hooks
+perch antigravity install|uninstall  # install/remove Antigravity IDE hooks
 perch status                         # relay, key, direct, watcher state
 perch version                        # client and relay versions
 perch pair <server> <code>           # connect or move this laptop; reloads a running watcher
