@@ -126,7 +126,17 @@ export function transcriptTook(path: string, from: number, needle: string): bool
       d.type === 'user' && typeof d.message?.content === 'string' ? d.message.content
       : d.type === 'queue-operation' && d.operation === 'enqueue' && typeof d.content === 'string' ? d.content
       : null
-    if (content !== null && oneLine(content).startsWith(needle)) return true
+    if (content === null) continue
+    const normalized = oneLine(content)
+    if (normalized.startsWith(needle)) return true
+    // Claude Code's bash-in-prompt mode (`! command`) is recorded as
+    // <bash-input>command</bash-input>, not as a normal prompt; the leading bang is stripped.
+    const bash = /<bash-input>([\s\S]*?)<\/bash-input>/.exec(content)
+    if (bash) {
+      const command = oneLine(bash[1])
+      const wanted = oneLine(needle).replace(/^!\s*/, '')
+      if (wanted && command.startsWith(wanted)) return true
+    }
   }
   return false
 }

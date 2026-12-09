@@ -112,6 +112,38 @@ test('delivered means Claude Code took it: idle prompt or mid-turn queue entry',
   }
 })
 
+test('a Claude Code bash-in-prompt (! command) is delivered via its bash-input transcript entry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-bash-input-'))
+  const transcript = join(dir, 's1.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  let pasted = ''
+  w.keyDelay = 0
+  w.acceptWait = 100
+  w.keys = async (_sock, data) => {
+    sent.push(data)
+    if (data.startsWith('\x1b[200~')) pasted = data.slice(6, -6)
+    if (data === '\r') {
+      // Claude Code strips the leading ! and wraps the shell command in a bash-input block.
+      const command = pasted.replace(/^!\s*/, '')
+      appendFileSync(transcript, JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: `<bash-input>${command}</bash-input>` },
+      }) + '\n')
+    }
+    return true
+  }
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript })
+  w.receive(msg('presence', { away: true }, null as any))
+  w.receive(msg('prompt', { text: '! git status' }))
+  await Bun.sleep(50)
+  const types = out(w).map((m) => m.type)
+  expect(types).toContain('delivered')
+  expect(types).not.toContain('delivery_failed')
+  expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
 test('a swallowed Enter is pressed again; text Claude Code never takes is reported, not delivered', async () => {
   const retried = recording((enter) => enter === 2)
   retried.w.receive(msg('prompt', { text: 'second try' }))
