@@ -31,8 +31,9 @@ The client needs [Bun](https://bun.sh) and the agent you want to use on `PATH`
 CLI agents run in a Perch PTY so the phone can type messages and drive terminal
 menus. Desktop agents have no PTY: sessions, activity, and approvals appear on
 the phone, but typed prompts are rejected. Codex may ask you to trust the hooks
-in its `/hooks` view the first time. Remove user-level hooks with
-`perch codex uninstall` or `perch antigravity uninstall`.
+in its `/hooks` view the first time; older builds also need
+`codex_hooks = true` under `[features]` in `~/.codex/config.toml`. Remove
+user-level hooks with `perch codex uninstall` or `perch antigravity uninstall`.
 
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
