@@ -145,6 +145,13 @@ describe('codex adapter', () => {
       .toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
     expect(codexAdapter.formatPermissionOutput({ behavior: 'deny', message: 'nope' }, { event: 'permission', raw: {}, env: {} }))
       .toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'nope' } } })
+    expect(codexAdapter.formatPermissionOutput({ behavior: 'deny' }, { event: 'permission', raw: {}, env: {} }))
+      .toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'Denied from phone' } } })
+    // Reserved fields fail Codex's hook closed, so they must never be forwarded.
+    expect(codexAdapter.formatPermissionOutput(
+      { behavior: 'allow', updatedInput: { command: 'other' }, updatedPermissions: [] },
+      { event: 'permission', raw: {}, env: {} },
+    )).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
     expect(codexAdapter.formatPermissionOutput(null, { event: 'permission', raw: {}, env: {} }))
       .toBeNull()
   })

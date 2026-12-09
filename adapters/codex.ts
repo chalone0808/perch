@@ -108,13 +108,13 @@ export const codexAdapter: AgentAdapter = {
   },
 
   formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
-    if (!decision) return null
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PermissionRequest',
-        decision,
-      },
-    }
+    if (!decision?.behavior) return null
+    // Codex's PermissionRequest schema accepts only `behavior` and, for deny, `message`.
+    // Reserved fields such as updatedInput/updatedPermissions fail the hook closed.
+    const out = decision.behavior === 'deny'
+      ? { behavior: 'deny', message: decision.message ?? 'Denied from phone' }
+      : { behavior: 'allow' }
+    return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: out } }
   },
 
   buildHookConfig(opts: HookConfigOptions): Record<string, unknown> {
