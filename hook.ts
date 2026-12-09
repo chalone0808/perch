@@ -21,10 +21,14 @@ const adapter = resolveHookAdapter(adapterName, process.env)
 const antigravityTool = event === 'tool' && (adapter.id === 'antigravity' || adapter.id === 'agy')
 const failClosed = () => {
   if (!antigravityTool) return
+  // `ask` is a gate, not a bypass: Antigravity prompts locally. Emit a literal if formatting fails
+  // too, rather than leaving the tool with no decision.
   try {
     const out = adapter.formatPermissionOutput(null, { event, raw: {}, env: process.env })
-    if (out) console.log(JSON.stringify(out))
-  } catch {}
+    console.log(JSON.stringify(out ?? { decision: 'ask' }))
+  } catch {
+    console.log(JSON.stringify({ decision: 'ask' }))
+  }
 }
 if (existsSync(`${HOME}/paused`)) { failClosed(); process.exit(0) } // pause switch: touch ~/.perch/paused
 
