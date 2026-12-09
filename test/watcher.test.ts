@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test'
 import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Watcher, discoverCommands, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../watcher'
+import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../watcher'
 import { Keys, fingerprint } from '../e2e'
 import { VERSION, PROTOCOL } from '../version'
 
@@ -142,6 +142,30 @@ test('a Claude Code bash-in-prompt (! command) is delivered via its bash-input t
   expect(types).toContain('delivered')
   expect(types).not.toContain('delivery_failed')
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
+test('transcript helpers understand Codex rollout records', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'perch-codex-rollout-')), 'rollout.jsonl')
+  writeFileSync(path,
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix the tests' } }) + '\n' +
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Working on it.' }] } }) + '\n')
+  expect(transcriptTook(path, 0, 'fix the tests')).toBe(true)
+  expect(readTexts(path, 0).texts).toEqual(['Working on it.'])
+
+  // Codex shell mode (`!cmd`) is a response_item with a tagged user_shell_command block.
+  const shell = join(mkdtempSync(join(tmpdir(), 'perch-codex-shell-')), 'rollout.jsonl')
+  writeFileSync(shell, JSON.stringify({
+    type: 'response_item',
+    payload: {
+      type: 'message',
+      role: 'user',
+      content: [{
+        type: 'input_text',
+        text: '<user_shell_command>\n<command>\ngit status\n</command>\n<result>clean</result>\n</user_shell_command>',
+      }],
+    },
+  }) + '\n')
+  expect(transcriptTook(shell, 0, '! git status')).toBe(true)
 })
 
 test('transcriptTook strips any adapter-declared inline-shell prefix', () => {

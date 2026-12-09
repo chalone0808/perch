@@ -96,6 +96,17 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
       if (!line.includes('"assistant"')) continue
       try {
         const d = JSON.parse(line)
+        // Codex rollout: response_item/message role=assistant with output_text blocks.
+        if (d.type === 'response_item' && !d.isSidechain) {
+          const p = d.payload
+          if (p?.type === 'message' && p.role === 'assistant') {
+            const blocks = typeof p.content === 'string' ? [{ type: 'text', text: p.content }] : p.content ?? []
+            for (const b of blocks) {
+              if ((b?.type === 'output_text' || b?.type === 'text') && b.text?.trim()) texts.push(b.text)
+            }
+          }
+          continue
+        }
         if (d.type !== 'assistant' || d.isSidechain) continue
         for (const b of d.message?.content ?? []) if (b?.type === 'text' && b.text?.trim()) texts.push(b.text)
       } catch {}
@@ -105,6 +116,16 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 }
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
+
+// Codex response_item message content is an array of typed blocks; Claude uses a string.
+function messageText(content: unknown): string | null {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return null
+  const parts = content
+    .map((b: any) => (typeof b?.text === 'string' ? b.text : null))
+    .filter((t): t is string => t !== null)
+  return parts.length ? parts.join('\n') : null
+}
 
 // A user prompt or queued message in an agent transcript (after byte [from]) starting with
 // [needle], compared with whitespace collapsed.
@@ -131,15 +152,21 @@ export function transcriptTook(
     const content =
       d.type === 'user' && typeof d.message?.content === 'string' ? d.message.content
       : d.type === 'queue-operation' && d.operation === 'enqueue' && typeof d.content === 'string' ? d.content
+      // Codex rollout: event_msg/user_message carries the clean prompt text.
+      : d.type === 'event_msg' && d.payload?.type === 'user_message' && typeof d.payload.message === 'string' ? d.payload.message
+      : d.type === 'response_item' && d.payload?.type === 'message' && d.payload.role === 'user' ? messageText(d.payload.content)
       : null
     if (content === null) continue
     const normalized = oneLine(content)
     if (normalized.startsWith(needle)) return true
-    // Claude Code's bash-in-prompt mode (and compatible agents) is recorded as
-    // <bash-input>command</bash-input>, not as a normal prompt; the inline-shell prefix is stripped.
+    // Inline shell is recorded as a tagged block rather than a normal prompt:
+    // Claude Code uses <bash-input>command</bash-input>; Codex uses
+    // <user_shell_command><command>command</command>...</user_shell_command>.
+    // Compare the command with the adapter's prefix stripped from the typed text.
     const bash = /<bash-input>([\s\S]*?)<\/bash-input>/.exec(content)
-    if (bash) {
-      const command = oneLine(bash[1])
+    const userShell = /<user_shell_command>[\s\S]*?<command>([\s\S]*?)<\/command>/.exec(content)
+    const command = bash ? oneLine(bash[1]) : userShell ? oneLine(userShell[1]) : null
+    if (command !== null) {
       let wanted = oneLine(needle)
       for (const prefix of [...shellPrefixes].sort((a, b) => b.length - a.length)) {
         if (wanted.startsWith(prefix)) {
