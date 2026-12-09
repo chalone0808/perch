@@ -234,6 +234,21 @@ test('agy replies are read from the transcript written after Stop', async () => 
   expect(reply?.body.partial).toBe(false)
 })
 
+test('Antigravity Stop reads the final reply already in the transcript', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-antigravity-reply-'))
+  const transcript = join(dir, 'transcript.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: null, transcript, agent: 'antigravity', agent_desktop: true })
+  appendFileSync(transcript, JSON.stringify({
+    source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Here is the answer.', tool_calls: [],
+  }) + '\n')
+  await w.stop({ session_id: 's1', cwd: '/x', text: '', keys: null, transcript })
+  const reply = out(w).find((m) => m.type === 'agent_reply')
+  expect(reply?.body.text).toBe('Here is the answer.')
+  expect(reply?.body.partial).toBe(false)
+})
+
 test('agy prompts are delivered on successful typing while its transcript lags', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perch-agy-'))
   const transcript = join(dir, 'transcript.jsonl')
