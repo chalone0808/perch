@@ -93,9 +93,19 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
     const end = buf.lastIndexOf(0x0a) + 1
     const texts: string[] = []
     for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
-      if (!line.includes('"assistant"')) continue
+      if (!line.includes('"assistant"') && !line.includes('"PLANNER_RESPONSE"')) continue
       try {
         const d = JSON.parse(line)
+        // Antigravity: one step per line; MODEL/PLANNER_RESPONSE carries the reply text.
+        if (d.source === 'MODEL' && d.type === 'PLANNER_RESPONSE') {
+          const text = typeof d.content === 'string'
+            ? d.content
+            : typeof d.content?.text === 'string'
+              ? d.content.text
+              : messageText(d.content)
+          if (text?.trim()) texts.push(text)
+          continue
+        }
         // Codex rollout: response_item/message role=assistant with output_text blocks.
         if (d.type === 'response_item' && !d.isSidechain) {
           const p = d.payload
@@ -494,6 +504,9 @@ export class Watcher {
   // from the Stop hook before it's in the transcript; it must not be sent again when it lands)
   // ponytail: in memory; after a watcher restart, reading resumes from the end of the transcript
   read = new Map<string, { path: string; offset: number; sent: string[] }>()
+  // agy writes its transcript a few seconds after Stop; poll briefly for the final reply.
+  lateReadDelay = 1500
+  latePollTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
@@ -641,6 +654,50 @@ export class Watcher {
     if (final && !seen) { r.sent.push(final); if (r.sent.length > 10) r.sent.shift() }
   }
 
+  /// Read new assistant text without a Stop-hook final, marking the last block final. Used for
+  /// agents whose transcript is the only reply source (Antigravity), including a late write.
+  lateTexts(session_id: string, path?: string | null): boolean {
+    if (!path) return false
+    let r = this.read.get(session_id)
+    if (!r || r.path !== path) {
+      let size = 0
+      try { size = statSync(path).size } catch {}
+      this.read.set(session_id, (r = { path, offset: size, sent: [] }))
+    }
+    const { texts, offset } = readTexts(path, r.offset)
+    r.offset = offset
+    const fresh: string[] = []
+    for (const text of texts) {
+      const i = r.sent.indexOf(text)
+      if (i >= 0) { r.sent.splice(i, 1); continue }
+      fresh.push(text)
+    }
+    if (!fresh.length) return false
+    fresh.forEach((text, i) => {
+      this.emit('agent_reply', session_id, { text, partial: i < fresh.length - 1 }, this.away)
+    })
+    return true
+  }
+
+  private clearLatePoll(session_id: string) {
+    const timer = this.latePollTimers.get(session_id)
+    if (timer) clearTimeout(timer)
+    this.latePollTimers.delete(session_id)
+  }
+
+  private pollLateTexts(session_id: string, path: string | null | undefined, attempt = 0) {
+    if (!path || attempt > 12) return
+    this.clearLatePoll(session_id)
+    const timer = setTimeout(() => {
+      this.latePollTimers.delete(session_id)
+      const ended = (this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null)?.ended
+      if (ended === 1) return
+      if (!this.lateTexts(session_id, path)) this.pollLateTexts(session_id, path, attempt + 1)
+    }, this.lateReadDelay)
+    timer.unref?.()
+    this.latePollTimers.set(session_id, timer)
+  }
+
   // ---- called by hooks ----
 
   sessionStart({ session_id, cwd, keys, transcript, source, agent, agent_desktop }: {
@@ -648,6 +705,7 @@ export class Watcher {
     agent?: string; agent_desktop?: boolean
   }) {
     this.claim(session_id, keys)
+    this.clearLatePoll(session_id)
     this.setActive(session_id, false) // a fresh (or resumed) session starts idle
     if (source === 'compact') {
       // `/compact` rewrites (or replaces) the transcript with a summary of the old history. Pin the
@@ -719,6 +777,7 @@ export class Watcher {
   end(session_id: string, reason: string) {
     const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
     if (row && row.ended === 1) return // already ended
+    this.clearLatePoll(session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
@@ -820,9 +879,22 @@ export class Watcher {
 
   stop({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
     this.claim(session_id, keys ?? null)
-    this.texts(session_id, transcript, text)
+    const agent = (this.db.query('select agent from sessions where id = ?').get(session_id) as { agent: string | null } | null)?.agent
+    if (agent === 'agy' || agent === 'antigravity') {
+      // Antigravity's Stop payload has no assistant text. The IDE flushes its transcript before
+      // Stop; agy writes it a few seconds after, so poll until the final PLANNER_RESPONSE appears.
+      const got = this.lateTexts(session_id, transcript)
+      if (!got && transcript) this.pollLateTexts(session_id, transcript)
+      if (!got && text) {
+        const r = this.read.get(session_id)
+        if (r) { r.sent.push(text); if (r.sent.length > 10) r.sent.shift() }
+        this.emit('agent_reply', session_id, { cwd, text }, this.away)
+      }
+    } else {
+      this.texts(session_id, transcript, text)
+      this.emit('agent_reply', session_id, { cwd, text }, this.away)
+    }
     this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
-    this.emit('agent_reply', session_id, { cwd, text }, this.away)
     this.refreshCommands(session_id, cwd)
     this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open

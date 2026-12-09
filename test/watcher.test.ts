@@ -166,6 +166,12 @@ test('transcript helpers understand Codex rollout records', () => {
     },
   }) + '\n')
   expect(transcriptTook(shell, 0, '! git status')).toBe(true)
+
+  const antigravity = join(mkdtempSync(join(tmpdir(), 'perch-agy-rollout-')), 'transcript.jsonl')
+  writeFileSync(antigravity, JSON.stringify({
+    step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'First.', tool_calls: [],
+  }) + '\n')
+  expect(readTexts(antigravity, 0).texts).toEqual(['First.'])
 })
 
 test('transcriptTook strips any adapter-declared inline-shell prefix', () => {
@@ -207,6 +213,25 @@ test('a non-Claude inline-shell prompt is delivered using that adapter’s prefi
   expect(types).toContain('delivered')
   expect(types).not.toContain('delivery_failed')
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
+test('agy replies are read from the transcript written after Stop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-agy-reply-'))
+  const transcript = join(dir, 'transcript_full.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  w.lateReadDelay = 100
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
+  await w.stop({ session_id: 's1', cwd: '/x', text: '', keys: '/tmp/k.sock', transcript })
+  expect(out(w).filter((m) => m.type === 'agent_reply')).toHaveLength(0)
+
+  appendFileSync(transcript, JSON.stringify({
+    source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Done with the task.',
+  }) + '\n')
+  await Bun.sleep(250)
+  const reply = out(w).find((m) => m.type === 'agent_reply')
+  expect(reply?.body.text).toBe('Done with the task.')
+  expect(reply?.body.partial).toBe(false)
 })
 
 test('agy prompts are delivered on successful typing while its transcript lags', async () => {
