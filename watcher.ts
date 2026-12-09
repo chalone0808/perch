@@ -1206,7 +1206,8 @@ export class Watcher {
     }
     const sessionRow = this.db.query('select cwd, agent from sessions where id = ?')
       .get(session) as { cwd: string | null; agent: string | null } | null
-    const adapter = getAdapter(sessionRow?.agent)
+    // Rows created before the agent column existed have no agent; they are Claude sessions.
+    const adapter = getAdapter(sessionRow?.agent) ?? getAdapter('claude')
     const shellPrefixes = adapter?.inlineShellPrefixes ?? []
     const firstText = typeof queued[0]?.text === 'string' ? queued[0].text.trimStart() : ''
     const inlineShell = shellPrefixes.some((prefix) => firstText.startsWith(prefix))
