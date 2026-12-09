@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { shellQuote } from './types'
 import type {
   AgentAdapter,
   HookConfigOptions,
@@ -33,7 +34,7 @@ const READ_ONLY_TOOLS = new Set([
 ])
 
 const hookCmd = (opts: HookConfigOptions, event: string) =>
-  `"${opts.bunPath}" "${opts.hookScriptPath}" ${MARKER} ${event}`
+  `${shellQuote(opts.bunPath)} ${shellQuote(opts.hookScriptPath)} ${MARKER} ${event}`
 
 export function antigravityHooksPath(homeDir: string): string {
   return join(homeDir, '.gemini', 'config', 'hooks.json')

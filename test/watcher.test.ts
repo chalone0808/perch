@@ -218,6 +218,7 @@ test('Codex inline-shell commands are delivered on successful typing', async () 
   expect(types).toContain('delivered')
   expect(types).not.toContain('delivery_failed')
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+  expect(w.typed).toHaveLength(0)
 })
 
 test('reconcile ends a desktop session after a day without activity', () => {
@@ -694,6 +695,17 @@ test('session start publishes the session commands once, then only on change', (
   expect(out(w).filter((m) => m.type === 'commands')).toHaveLength(2)
 })
 
+test('non-Claude sessions do not get Claude command discovery', () => {
+  const root = mkdtempSync(join(tmpdir(), 'perch-project-'))
+  const home = mkdtempSync(join(tmpdir(), 'perch-home-'))
+  mkdirSync(join(root, '.claude/commands'), { recursive: true })
+  writeFileSync(join(root, '.claude/commands/deploy.md'), '---\ndescription: Ship it\n---\n')
+  const w = new Watcher(':memory:', { home })
+  w.sessionStart({ session_id: 'cx', cwd: root, keys: null, agent: 'codex' })
+  const cmd = out(w).find((m) => m.type === 'commands' && m.session_id === 'cx')
+  expect(cmd?.body).toEqual({ commands: [] })
+})
+
 test('no launcher socket: interrupt reports failure', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: null })
@@ -888,6 +900,10 @@ test('tool activity: a compact, one-line summary and a detail, never the whole i
   expect(toolSummary('Write', { file_path: '/w/notes.txt', content: 'secret' }).detail).toBe('/w/notes.txt')
   expect(toolSummary('NotebookEdit', { notebook_path: '/w/nb.ipynb', new_source: 'secret' }).summary).toBe('nb.ipynb')
   expect(toolSummary('Grep', { pattern: 'TODO', path: 'lib' }).summary).toBe('TODO')
+  expect(toolSummary('run_command', { CommandLine: 'bun test' })).toEqual({
+    tool: 'run_command', summary: 'bun test', detail: 'bun test',
+  })
+  expect(toolSummary('write_file', { TargetFile: '/w/app/a.ts', CodeContent: 'secret' }).detail).toBe('/w/app/a.ts')
 })
 
 const turns = (w: Watcher) => out(w).filter((m) => m.type === 'turn').map((m) => m.body.working)

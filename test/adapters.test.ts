@@ -12,6 +12,7 @@ import {
   codexHooksPath,
   getAdapter,
   resolveHookAdapter,
+  shellQuote,
 } from '../adapters'
 import { Watcher } from '../watcher'
 
@@ -37,6 +38,7 @@ describe('adapter registry', () => {
     expect(agyAdapter.promptAcceptance).toBe('hook')
     expect(antigravityAdapter.promptAcceptance).toBe('hook')
     expect(claudeAdapter.promptAcceptance).toBeUndefined()
+    expect(shellQuote('/tmp/a"b$c`d')).toBe('"/tmp/a\\"b\\$c\\`d"')
   })
 })
 
@@ -47,7 +49,7 @@ describe('claude adapter', () => {
       hookScriptPath: '/opt/perch/hook.ts',
       permissionTimeout: 3600,
     }) as any
-    expect(cfg.hooks.SessionStart[0].hooks[0].command).toBe('"/usr/local/bin/bun" "/opt/perch/hook.ts" start')
+    expect(cfg.hooks.SessionStart[0].hooks[0].command).toBe('"/usr/local/bin/bun" "/opt/perch/hook.ts" --adapter claude start')
     expect(cfg.hooks.PermissionRequest[0].hooks[0].timeout).toBe(3600)
     expect(cfg.hooks.PostToolUse[0].matcher).toBe('AskUserQuestion|ExitPlanMode')
 
@@ -104,6 +106,7 @@ describe('codex adapter', () => {
       expect(installed.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
       expect(installed.hooks.PreToolUse[1].hooks[0].command).toContain('--adapter codex tool')
       expect(installed.hooks.PermissionRequest[0].hooks[0].timeout).toBe(600)
+      expect(installed.hooks.SessionEnd[0].hooks[0].timeout).toBe(3)
       expect(installed.hooks.PostToolUse).toBeUndefined()
 
       // Idempotent second install
@@ -162,6 +165,11 @@ describe('codex adapter', () => {
     )).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
     expect(codexAdapter.formatPermissionOutput(null, { event: 'permission', raw: {}, env: {} }))
       .toBeNull()
+    expect(codexAdapter.normalizeHook({
+      event: 'stop',
+      raw: { session_id: 'cx-1', cwd: '/proj', last_assistant_message: 'done' },
+      env: { PERCH_AGENT_DESKTOP: '0' },
+    })?.defaultOutput).toEqual({})
   })
 })
 

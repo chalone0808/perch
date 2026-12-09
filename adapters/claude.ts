@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { shellQuote } from './types'
 import type {
   AgentAdapter,
   HookConfigOptions,
@@ -11,7 +12,7 @@ import type {
 } from './types'
 
 const hookCmd = (opts: HookConfigOptions, event: string) =>
-  `"${opts.bunPath}" "${opts.hookScriptPath}" ${event}`
+  `${shellQuote(opts.bunPath)} ${shellQuote(opts.hookScriptPath)} --adapter claude ${event}`
 
 export const claudeAdapter: AgentAdapter = {
   id: 'claude',
@@ -96,7 +97,7 @@ export const claudeAdapter: AgentAdapter = {
     return {
       bin: 'claude',
       args: ['--settings', configPath, ...opts.args],
-      env: { ...process.env, PERCH_KEYS: opts.keysSock, PERCH_AGENT: 'claude' },
+      env: { ...process.env, PERCH_KEYS: opts.keysSock, PERCH_AGENT: 'claude', PERCH_AGENT_DESKTOP: '0' },
     }
   },
 }

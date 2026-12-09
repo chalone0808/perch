@@ -273,16 +273,23 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
       console.error(`${adapter.displayName} does not support user-level hook installation`)
       process.exit(1)
     }
-    const res = adapter.installHooks({
-      homeDir: homedir(),
-      perchHome: HOME,
-      bunPath: process.execPath,
-      hookScriptPath,
-      permissionTimeout,
-    })
+    let res: { configPath: string; changed: boolean }
+    try {
+      res = adapter.installHooks({
+        homeDir: homedir(),
+        perchHome: HOME,
+        bunPath: process.execPath,
+        hookScriptPath,
+        permissionTimeout,
+      })
+    } catch (e) {
+      console.error(`${adapter.displayName} hooks not installed: ${e instanceof Error ? e.message : String(e)}`)
+      process.exit(1)
+    }
     if (!(await ensureWatcher())) process.exit(1)
     console.log(`${res.changed ? 'installed' : 'verified'} ${adapter.displayName} hooks in ${res.configPath}`)
     if (adapter.id === 'codex') {
+      console.log('Trust the Perch hooks in Codex\'s /hooks view the first time.')
       const hint = codexHooksHint(homedir())
       if (hint) console.error(hint)
     }
@@ -302,15 +309,21 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   mkdirSync(HOME, { recursive: true, mode: 0o700 })
   mkdirSync(`${HOME}/keys`, { recursive: true, mode: 0o700 })
   const keysSock = `${HOME}/keys/${process.pid}.sock`
-  const spec = adapter.buildLaunchSpec({
-    args: cmdArgs,
-    homeDir: homedir(),
-    perchHome: HOME,
-    keysSock,
-    bunPath: process.execPath,
-    hookScriptPath,
-    permissionTimeout,
-  })
+  let spec: ReturnType<NonNullable<AgentAdapter['buildLaunchSpec']>>
+  try {
+    spec = adapter.buildLaunchSpec({
+      args: cmdArgs,
+      homeDir: homedir(),
+      perchHome: HOME,
+      keysSock,
+      bunPath: process.execPath,
+      hookScriptPath,
+      permissionTimeout,
+    })
+  } catch (e) {
+    console.error(`${adapter.displayName} hooks not installed: ${e instanceof Error ? e.message : String(e)}`)
+    process.exit(1)
+  }
   const { stdin, stdout } = process
   const view = new TerminalScreen(stdout.columns ?? 80, stdout.rows ?? 24)
   const proc = Bun.spawn([spec.bin, ...spec.args], {

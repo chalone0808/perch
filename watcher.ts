@@ -263,6 +263,23 @@ export function toolSummary(tool: string, input: any): { tool: string; summary: 
     case 'ExitPlanMode':
       summary = 'Plan ready'
       break
+    // Antigravity passes protojson args with capitalized keys.
+    case 'run_command':
+    case 'write_file':
+    case 'write_to_file':
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'read_file':
+    case 'view_file':
+    case 'list_dir':
+    case 'list_directory': {
+      const command = str('CommandLine') || str('command') || str('Command')
+      const path = str('TargetFile') || str('AbsolutePath') || str('Path') || str('path') || str('file_path')
+      summary = command ? oneLine(command) : path ? shortPath(path) : ''
+      detail = command || path
+      break
+    }
     default:
       summary = ['command', 'file_path', 'path', 'query', 'url', 'prompt', 'description']
         .map(str).find(Boolean) ?? ''
@@ -605,8 +622,9 @@ export class Watcher {
   // it when the set changed (say, the agent created a skill during the turn).
   refreshCommands(session_id: string, cwd: string | null | undefined, force = false, to?: string[], snapshot = false) {
     if (!cwd) return
+    const agent = (this.db.query('select agent from sessions where id = ?').get(session_id) as { agent: string | null } | null)?.agent ?? 'claude'
     let commands: CommandInfo[]
-    try { commands = discoverCommands(cwd, this.home) } catch { return }
+    try { commands = agent === 'claude' ? discoverCommands(cwd, this.home) : [] } catch { return }
     const key = JSON.stringify(commands)
     if (!force && this.sentCommands.get(session_id) === key) return
     this.sentCommands.set(session_id, key)
@@ -632,6 +650,16 @@ export class Watcher {
     }
     for (const [request_id, p] of this.perms) {
       this.emit('needs_attention', p.session, { request_id, tool_name: p.tool, tool_input: p.input }, false, to, true)
+    }
+    // Polled approvals live in pending_perms, not this.perms; replay the live ones too.
+    const pending = this.db.query(
+      `select id, session_id, tool, input from pending_perms where decision is null and expired = 0`,
+    ).all() as { id: string; session_id: string; tool: string; input: string }[]
+    for (const p of pending) {
+      if (this.perms.has(p.id)) continue
+      let input: unknown = null
+      try { input = JSON.parse(p.input) } catch {}
+      this.emit('needs_attention', p.session_id, { request_id: p.id, tool_name: p.tool, tool_input: input }, false, to, true)
     }
     this.emit('presence', null, { away: this.away }, false, to, true)
   }
@@ -1366,6 +1394,10 @@ export class Watcher {
       }
     }
     mark('delivered')
+    if (typedShell || typedPrompt) {
+      const ti = this.typed.indexOf(echo)
+      if (ti >= 0) this.typed.splice(ti, 1) // no prompt hook will arrive to consume it
+    }
     this.emit('delivered', session, { ids })
   }
 

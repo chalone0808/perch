@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { shellQuote } from './types'
 import type {
   AgentAdapter,
   HookConfigOptions,
@@ -14,7 +15,7 @@ import type {
 const MARKER = '--adapter codex'
 
 const hookCmd = (opts: HookConfigOptions, event: string) =>
-  `"${opts.bunPath}" "${opts.hookScriptPath}" ${MARKER} ${event}`
+  `${shellQuote(opts.bunPath)} ${shellQuote(opts.hookScriptPath)} ${MARKER} ${event}`
 
 export function codexHooksPath(homeDir: string, env: Record<string, string | undefined> = process.env): string {
   const codexHome = env.CODEX_HOME?.trim() || join(homeDir, '.codex')
@@ -87,6 +88,7 @@ export const codexAdapter: AgentAdapter = {
         return {
           perchEvent: 'stop',
           payload: { ...base, text: raw.last_assistant_message ?? raw.message ?? '' },
+          defaultOutput: {},
         }
       case 'prompt':
         return {
@@ -134,7 +136,8 @@ export const codexAdapter: AgentAdapter = {
     return {
       hooks: {
         SessionStart: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'start'), timeout: 10 }] }],
-        SessionEnd: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'end'), timeout: 10 }] }],
+        // Codex caps SessionEnd at 3 seconds.
+        SessionEnd: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'end'), timeout: 3 }] }],
         UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'prompt'), timeout: 10 }] }],
         PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: 10 }] }],
         PermissionRequest: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'permission'), timeout: opts.permissionTimeout }] }],

@@ -3,6 +3,11 @@
 // Perch watcher endpoints (/hook/start, /hook/prompt, /hook/tool, /hook/result,
 // /hook/stop, /hook/end, /hook/permission).
 
+/// Quote a path/argument for the POSIX shell used by agent hook commands.
+export function shellQuote(s: string): string {
+  return '"' + s.replace(/["\\$`]/g, '\\$&') + '"'
+}
+
 export type PerchHookEvent =
   | 'start'
   | 'stop'
