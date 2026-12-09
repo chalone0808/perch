@@ -1,0 +1,111 @@
+// Shared interface for coding-agent adapters in Perch.
+// Each adapter translates its agent's native hook payloads and config layout into
+// Perch watcher endpoints (/hook/start, /hook/prompt, /hook/tool, /hook/result,
+// /hook/stop, /hook/end, /hook/permission).
+
+export type PerchHookEvent =
+  | 'start'
+  | 'stop'
+  | 'prompt'
+  | 'tool'
+  | 'result'
+  | 'end'
+  | 'permission'
+
+export interface NormalizedHookPayload {
+  session_id: string
+  cwd: string
+  keys: string | null
+  transcript: string | null
+  agent: string
+  agent_desktop: boolean
+  source?: string
+  text?: string
+  tool_name?: string
+  tool_input?: unknown
+  reason?: string
+}
+
+export interface NormalizedHookResult {
+  perchEvent: PerchHookEvent
+  payload: NormalizedHookPayload
+  /**
+   * When true, `hook.ts` records the tool activity via `/hook/tool` and also polls
+   * `/hook/permission` so a single PreToolUse hook (e.g. Antigravity) can gate execution.
+   */
+  alsoCheckPermission?: boolean
+  /**
+   * Default stdout JSON emitted when the hook finishes normally without a permission
+   * decision (for example, Antigravity's `{"decision":"ask"}` or `{}`).
+   */
+  defaultOutput?: Record<string, unknown> | null
+}
+
+export interface HookInvocationContext {
+  event: string
+  raw: Record<string, any>
+  env: Record<string, string | undefined>
+}
+
+export interface PermissionDecision {
+  behavior?: 'allow' | 'deny'
+  message?: string
+  updatedInput?: Record<string, unknown>
+  updatedPermissions?: unknown
+}
+
+export interface HookConfigOptions {
+  bunPath: string
+  hookScriptPath: string
+  permissionTimeout: number
+}
+
+export interface InstallHooksOptions extends HookConfigOptions {
+  homeDir: string
+  perchHome: string
+}
+
+export interface LaunchSpecOptions extends InstallHooksOptions {
+  args: string[]
+  keysSock: string
+}
+
+export interface LaunchSpec {
+  bin: string
+  args: string[]
+  env: Record<string, string | undefined>
+}
+
+export interface AgentAdapter {
+  /** Wire agent id sent on `session_start` (`claude`, `codex`, `agy`, `antigravity`, ...). */
+  readonly id: string
+  /** CLI subcommand under `perch <command>`. */
+  readonly command: string
+  /** Human-readable name. */
+  readonly displayName: string
+  /** True for desktop/IDE agents with no PTY (limited to approvals and messages). */
+  readonly isDesktop: boolean
+  /** True when `perch <command>` launches a CLI binary inside a Perch PTY. */
+  readonly supportsPty: boolean
+
+  /** Translate an incoming hook payload into a Perch watcher request, or `null` to ignore. */
+  normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null
+
+  /** Format a Perch permission decision into stdout JSON for this agent, or `null` for no output. */
+  formatPermissionOutput(
+    decision: PermissionDecision | null,
+    ctx: HookInvocationContext,
+  ): Record<string, unknown> | null
+
+  /** Build the hook configuration object for this agent. */
+  buildHookConfig(opts: HookConfigOptions): Record<string, unknown>
+
+  /** Install or merge hooks into the agent's config file. */
+  installHooks?(opts: InstallHooksOptions): { configPath: string; changed: boolean }
+
+  /** Remove only Perch's hook entries from the agent's config file. */
+  uninstallHooks?(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean }
+
+  /** Build the binary, arguments, and environment for PTY launch (CLI adapters only). */
+  buildLaunchSpec?(opts: LaunchSpecOptions): LaunchSpec
+}

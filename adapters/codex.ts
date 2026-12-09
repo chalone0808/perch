@@ -1,0 +1,186 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type {
+  AgentAdapter,
+  HookConfigOptions,
+  HookInvocationContext,
+  InstallHooksOptions,
+  LaunchSpec,
+  LaunchSpecOptions,
+  NormalizedHookResult,
+  PermissionDecision,
+} from './types'
+
+const MARKER = '--adapter codex'
+
+const hookCmd = (opts: HookConfigOptions, event: string) =>
+  `"${opts.bunPath}" "${opts.hookScriptPath}" ${MARKER} ${event}`
+
+export function codexHooksPath(homeDir: string, env: Record<string, string | undefined> = process.env): string {
+  const codexHome = env.CODEX_HOME?.trim() || join(homeDir, '.codex')
+  return join(codexHome, 'hooks.json')
+}
+
+function isPerchEntry(entry: any): boolean {
+  if (!entry || typeof entry !== 'object') return false
+  if (typeof entry.command === 'string' && entry.command.includes(MARKER)) return true
+  if (Array.isArray(entry.hooks)) {
+    return entry.hooks.some((h: any) => typeof h?.command === 'string' && h.command.includes(MARKER))
+  }
+  return false
+}
+
+function readJsonFile(path: string): Record<string, any> {
+  if (!existsSync(path)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export const codexAdapter: AgentAdapter = {
+  id: 'codex',
+  command: 'codex',
+  displayName: 'Codex',
+  isDesktop: false,
+  supportsPty: true,
+
+  normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null {
+    const { event, raw, env } = ctx
+    const session_id = typeof raw.session_id === 'string'
+      ? raw.session_id
+      : typeof raw.thread_id === 'string'
+        ? raw.thread_id
+        : ''
+    if (!session_id) return null
+    const keys = env.PERCH_KEYS ?? null
+    // When Codex Desktop fires user-level hooks (~/.codex/hooks.json), PERCH_KEYS is absent.
+    const agent_desktop = env.PERCH_AGENT_DESKTOP === '1' || (env.PERCH_AGENT_DESKTOP !== '0' && !keys)
+    const base = {
+      session_id,
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+      keys,
+      transcript: typeof raw.transcript_path === 'string' ? raw.transcript_path : null,
+      agent: 'codex',
+      agent_desktop,
+    }
+    switch (event) {
+      case 'start':
+        return { perchEvent: 'start', payload: { ...base, source: raw.source } }
+      case 'stop':
+        return {
+          perchEvent: 'stop',
+          payload: { ...base, text: raw.last_assistant_message ?? raw.message ?? '' },
+        }
+      case 'prompt':
+        return {
+          perchEvent: 'prompt',
+          payload: { ...base, text: raw.prompt ?? raw.user_prompt ?? '' },
+        }
+      case 'tool':
+        return {
+          perchEvent: 'tool',
+          payload: {
+            ...base,
+            tool_name: raw.tool_name ?? 'tool',
+            tool_input: raw.tool_input ?? {},
+          },
+        }
+      case 'result':
+        return { perchEvent: 'result', payload: { ...base, tool_name: raw.tool_name } }
+      case 'end':
+        return { perchEvent: 'end', payload: { ...base, reason: raw.reason ?? 'other' } }
+      case 'permission':
+        return {
+          perchEvent: 'permission',
+          payload: {
+            ...base,
+            tool_name: raw.tool_name ?? 'tool',
+            tool_input: raw.tool_input ?? {},
+          },
+        }
+      default:
+        return null
+    }
+  },
+
+  formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
+    if (!decision) return null
+    if (decision.behavior === 'deny') {
+      return {
+        decision: 'block',
+        reason: decision.message ?? 'Denied from phone',
+      }
+    }
+    return { decision: 'allow' }
+  },
+
+  buildHookConfig(opts: HookConfigOptions): Record<string, unknown> {
+    return {
+      hooks: {
+        SessionStart: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'start'), timeout: 10 }] }],
+        SessionEnd: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'end'), timeout: 10 }] }],
+        UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'prompt'), timeout: 10 }] }],
+        PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: 10 }] }],
+        PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }] }],
+        PermissionRequest: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'permission'), timeout: opts.permissionTimeout }] }],
+        Stop: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }] }],
+      },
+    }
+  },
+
+  installHooks(opts: InstallHooksOptions): { configPath: string; changed: boolean } {
+    const configPath = codexHooksPath(opts.homeDir)
+    mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 })
+    const existing = readJsonFile(configPath)
+    const existingHooks = existing.hooks && typeof existing.hooks === 'object' ? { ...existing.hooks } : {}
+    const desired = (this.buildHookConfig(opts) as { hooks: Record<string, any[]> }).hooks
+    for (const [event, entries] of Object.entries(desired)) {
+      const current = Array.isArray(existingHooks[event]) ? existingHooks[event].filter((e: any) => !isPerchEntry(e)) : []
+      existingHooks[event] = [...current, ...entries]
+    }
+    const next = { ...existing, hooks: existingHooks }
+    const serialized = JSON.stringify(next, null, 2) + '\n'
+    const before = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+    if (before !== serialized) writeFileSync(configPath, serialized)
+    return { configPath, changed: before !== serialized }
+  },
+
+  uninstallHooks(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean } {
+    const configPath = codexHooksPath(opts.homeDir)
+    if (!existsSync(configPath)) return { configPath, removed: false }
+    const existing = readJsonFile(configPath)
+    if (!existing.hooks || typeof existing.hooks !== 'object') return { configPath, removed: false }
+    let removed = false
+    const nextHooks: Record<string, any[]> = {}
+    for (const [event, entries] of Object.entries(existing.hooks)) {
+      if (!Array.isArray(entries)) continue
+      const filtered = entries.filter((e: any) => {
+        const match = isPerchEntry(e)
+        if (match) removed = true
+        return !match
+      })
+      if (filtered.length > 0) nextHooks[event] = filtered
+    }
+    if (removed) {
+      writeFileSync(configPath, JSON.stringify({ ...existing, hooks: nextHooks }, null, 2) + '\n')
+    }
+    return { configPath, removed }
+  },
+
+  buildLaunchSpec(opts: LaunchSpecOptions): LaunchSpec {
+    this.installHooks!(opts)
+    return {
+      bin: 'codex',
+      args: opts.args,
+      env: {
+        ...process.env,
+        PERCH_KEYS: opts.keysSock,
+        PERCH_AGENT: 'codex',
+        PERCH_AGENT_DESKTOP: '0',
+      },
+    }
+  },
+}

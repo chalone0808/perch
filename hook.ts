@@ -1,12 +1,20 @@
 #!/usr/bin/env bun
-// Claude Code hook entry: `bun hook.ts <start|stop|prompt|permission>`, hook JSON on stdin.
-// Rule: never break the agent. Any failure → exit 0 with no output.
+// Agent hook entry: `bun hook.ts [--adapter <claude|codex|agy|antigravity>] <start|stop|prompt|tool|result|end|permission>`
+// Hook JSON arrives on stdin. Rule: never break the agent. Any failure → exit 0 with no output.
 import { existsSync, openSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { HOME, SOCK } from './watcher'
+import { resolveHookAdapter } from './adapters'
 
-const event = process.argv[2]
-if (existsSync(`${HOME}/paused`)) process.exit(0) // pause switch: touch ~/.perch/paused
+function parseArgs(argv: string[]): { adapterName?: string; event?: string } {
+  if (argv[0] === '--adapter' && argv.length >= 3) {
+    return { adapterName: argv[1], event: argv[2] }
+  }
+  return { event: argv[0] }
+}
+
+const { adapterName, event } = parseArgs(process.argv.slice(2))
+if (!event || existsSync(`${HOME}/paused`)) process.exit(0) // pause switch: touch ~/.perch/paused
 
 const call = async (path: string, body?: unknown, opts: { timeout?: number } = {}) => {
   const res = await fetch(`http://perch${path}`, {
@@ -47,6 +55,20 @@ async function permissionByPolling(req: {
   return null
 }
 
+async function requestPermission(req: {
+  session_id: string; tool_name: unknown; tool_input: unknown; keys: string | null
+}): Promise<any | null> {
+  await ensureWatcher()
+  let protocol = 0
+  try { protocol = Number((await call('/version')).protocol) || 0 } catch {}
+  if (protocol >= 3) {
+    return await permissionByPolling(req)
+  }
+  // Older watcher: one blocking request. timeout: 0 disables Bun's 5-minute idle timer, or
+  // it would close the request long before the agent's hook timeout.
+  return (await call('/hook/permission', req, { timeout: 0 })).decision ?? null
+}
+
 async function ensureWatcher() {
   try { return await call('/status') } catch {}
   const log = openSync(`${HOME}/watcher.log`, 'a')
@@ -58,53 +80,67 @@ async function ensureWatcher() {
 }
 
 try {
-  const input = await Bun.stdin.json()
-  const session_id = input.session_id
-  // Empty for sessions launched outside `perch claude`; the watcher uses it to tell terminals apart.
-  const keys = process.env.PERCH_KEYS ?? null
-  const transcript = input.transcript_path ?? null
-  switch (event) {
+  const raw = await Bun.stdin.json()
+  const adapter = resolveHookAdapter(adapterName, process.env)
+  const ctx = { event, raw, env: process.env }
+  const normalized = adapter.normalizeHook(ctx)
+  if (!normalized) process.exit(0)
+
+  const { perchEvent, payload, alsoCheckPermission, defaultOutput } = normalized
+  const { session_id, cwd, keys, transcript } = payload
+
+  switch (perchEvent) {
     case 'start':
       await ensureWatcher()
       await call('/hook/start', {
-        session_id, cwd: input.cwd, keys, transcript, source: input.source,
-        agent: process.env.PERCH_AGENT ?? 'claude',
-        agent_desktop: process.env.PERCH_AGENT_DESKTOP === '1',
+        session_id,
+        cwd,
+        keys,
+        transcript,
+        source: payload.source,
+        agent: payload.agent,
+        agent_desktop: payload.agent_desktop,
       })
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'stop':
-      await call('/hook/stop', { session_id, cwd: input.cwd, text: input.last_assistant_message ?? '', keys, transcript })
+      await call('/hook/stop', { session_id, cwd, text: payload.text ?? '', keys, transcript })
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'prompt':
-      await call('/hook/prompt', { session_id, cwd: input.cwd, text: input.prompt ?? '', keys, transcript })
+      await call('/hook/prompt', { session_id, cwd, text: payload.text ?? '', keys, transcript })
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
-    case 'tool':
+    case 'tool': {
       await call('/hook/tool', {
-        session_id, cwd: input.cwd, tool_name: input.tool_name, tool_input: input.tool_input, keys, transcript,
+        session_id, cwd, tool_name: payload.tool_name, tool_input: payload.tool_input, keys, transcript,
       })
+      if (alsoCheckPermission) {
+        const decision = await requestPermission({
+          session_id, tool_name: payload.tool_name, tool_input: payload.tool_input, keys,
+        })
+        const out = adapter.formatPermissionOutput(decision, ctx)
+        if (out) console.log(JSON.stringify(out))
+      } else if (defaultOutput) {
+        console.log(JSON.stringify(defaultOutput))
+      }
       break
+    }
     case 'result':
       // The terminal answered an interactive dialog; close its phone card and free the queue.
-      await call('/hook/result', { session_id, tool_name: input.tool_name, keys })
+      await call('/hook/result', { session_id, tool_name: payload.tool_name, keys })
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'end':
-      await call('/hook/end', { session_id, cwd: input.cwd, reason: input.reason ?? 'other', keys })
+      await call('/hook/end', { session_id, cwd, reason: payload.reason ?? 'other', keys })
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'permission': {
-      await ensureWatcher()
-      let protocol = 0
-      try { protocol = Number((await call('/version')).protocol) || 0 } catch {}
-      let decision: any = null
-      if (protocol >= 3) {
-        decision = await permissionByPolling({ session_id, tool_name: input.tool_name, tool_input: input.tool_input, keys })
-      } else {
-        // Older watcher: one blocking request. timeout: 0 disables Bun's 5-minute idle timer, or
-        // it would close the request long before Claude Code's hook timeout.
-        decision = (await call('/hook/permission', {
-          session_id, tool_name: input.tool_name, tool_input: input.tool_input, keys,
-        }, { timeout: 0 })).decision
-      }
-      if (decision) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }))
+      const decision = await requestPermission({
+        session_id, tool_name: payload.tool_name, tool_input: payload.tool_input, keys,
+      })
+      const out = adapter.formatPermissionOutput(decision, ctx)
+      if (out) console.log(JSON.stringify(out))
       break
     }
   }

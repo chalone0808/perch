@@ -1,0 +1,428 @@
+import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  agyAdapter,
+  antigravityAdapter,
+  antigravityHooksPath,
+  claudeAdapter,
+  codexAdapter,
+  codexHooksPath,
+  getAdapter,
+  resolveHookAdapter,
+} from '../adapters'
+import { Watcher } from '../watcher'
+
+const hookScriptPath = new URL('../hook.ts', import.meta.url).pathname
+
+describe('adapter registry', () => {
+  test('resolves known adapters and defaults legacy hooks to claude', () => {
+    expect(getAdapter('claude')?.id).toBe('claude')
+    expect(getAdapter('codex')?.id).toBe('codex')
+    expect(getAdapter('agy')?.id).toBe('agy')
+    expect(getAdapter('antigravity')?.id).toBe('antigravity')
+    expect(getAdapter('unknown')).toBeNull()
+
+    expect(resolveHookAdapter(undefined, {}).id).toBe('claude')
+    expect(resolveHookAdapter(undefined, { PERCH_AGENT: 'codex' }).id).toBe('codex')
+    expect(resolveHookAdapter('antigravity', { PERCH_AGENT: 'claude' }).id).toBe('antigravity')
+  })
+})
+
+describe('claude adapter', () => {
+  test('preserves Claude Code hook schema and PermissionRequest output', () => {
+    const cfg = claudeAdapter.buildHookConfig({
+      bunPath: '/usr/local/bin/bun',
+      hookScriptPath: '/opt/perch/hook.ts',
+      permissionTimeout: 3600,
+    }) as any
+    expect(cfg.hooks.SessionStart[0].hooks[0].command).toBe('"/usr/local/bin/bun" "/opt/perch/hook.ts" start')
+    expect(cfg.hooks.PermissionRequest[0].hooks[0].timeout).toBe(3600)
+    expect(cfg.hooks.PostToolUse[0].matcher).toBe('AskUserQuestion|ExitPlanMode')
+
+    const norm = claudeAdapter.normalizeHook({
+      event: 'start',
+      raw: { session_id: 's-1', cwd: '/repo', transcript_path: '/t.jsonl', source: 'startup' },
+      env: { PERCH_KEYS: '/tmp/k.sock', PERCH_AGENT: 'claude' },
+    })
+    expect(norm?.perchEvent).toBe('start')
+    expect(norm?.payload).toMatchObject({
+      session_id: 's-1',
+      cwd: '/repo',
+      keys: '/tmp/k.sock',
+      agent: 'claude',
+      agent_desktop: false,
+    })
+
+    const out = claudeAdapter.formatPermissionOutput(
+      { behavior: 'allow' },
+      { event: 'permission', raw: {}, env: {} },
+    )
+    expect(out).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: { behavior: 'allow' },
+      },
+    })
+  })
+})
+
+describe('codex adapter', () => {
+  test('merges and uninstalls ~/.codex/hooks.json non-destructively', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-codex-'))
+    try {
+      const hooksFile = codexHooksPath(home, {})
+      mkdirSync(join(home, '.codex'), { recursive: true })
+      writeFileSync(hooksFile, JSON.stringify({
+        hooks: {
+          PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-hook' }] }],
+        },
+      }, null, 2))
+
+      const res1 = codexAdapter.installHooks!({
+        homeDir: home,
+        perchHome: join(home, '.perch'),
+        bunPath: '/opt/bun',
+        hookScriptPath: '/opt/hook.ts',
+        permissionTimeout: 600,
+      })
+      expect(res1.changed).toBe(true)
+      const installed = JSON.parse(readFileSync(hooksFile, 'utf8'))
+      expect(installed.hooks.PreToolUse).toHaveLength(2)
+      expect(installed.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
+      expect(installed.hooks.PreToolUse[1].hooks[0].command).toContain('--adapter codex tool')
+      expect(installed.hooks.PermissionRequest[0].hooks[0].timeout).toBe(600)
+
+      // Idempotent second install
+      const res2 = codexAdapter.installHooks!({
+        homeDir: home,
+        perchHome: join(home, '.perch'),
+        bunPath: '/opt/bun',
+        hookScriptPath: '/opt/hook.ts',
+        permissionTimeout: 600,
+      })
+      expect(res2.changed).toBe(false)
+
+      // Uninstall preserves user hook
+      const un = codexAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch') })
+      expect(un.removed).toBe(true)
+      const after = JSON.parse(readFileSync(hooksFile, 'utf8'))
+      expect(after.hooks.PreToolUse).toHaveLength(1)
+      expect(after.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
+      expect(after.hooks.SessionStart).toBeUndefined()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('detects CLI vs Desktop and formats allow/block decisions', () => {
+    const cli = codexAdapter.normalizeHook({
+      event: 'start',
+      raw: { session_id: 'cx-1', cwd: '/proj' },
+      env: { PERCH_KEYS: '/tmp/keys.sock', PERCH_AGENT: 'codex', PERCH_AGENT_DESKTOP: '0' },
+    })
+    expect(cli?.payload.agent).toBe('codex')
+    expect(cli?.payload.agent_desktop).toBe(false)
+    expect(cli?.payload.keys).toBe('/tmp/keys.sock')
+
+    const desktop = codexAdapter.normalizeHook({
+      event: 'start',
+      raw: { thread_id: 'cx-desk-1', cwd: '/proj' },
+      env: {},
+    })
+    expect(desktop?.payload.session_id).toBe('cx-desk-1')
+    expect(desktop?.payload.agent).toBe('codex')
+    expect(desktop?.payload.agent_desktop).toBe(true)
+    expect(desktop?.payload.keys).toBeNull()
+
+    expect(codexAdapter.formatPermissionOutput({ behavior: 'allow' }, { event: 'permission', raw: {}, env: {} }))
+      .toEqual({ decision: 'allow' })
+    expect(codexAdapter.formatPermissionOutput({ behavior: 'deny', message: 'nope' }, { event: 'permission', raw: {}, env: {} }))
+      .toEqual({ decision: 'block', reason: 'nope' })
+    expect(codexAdapter.formatPermissionOutput(null, { event: 'permission', raw: {}, env: {} }))
+      .toBeNull()
+  })
+})
+
+describe('antigravity & agy adapters', () => {
+  test('merges and uninstalls only the "perch" key in ~/.gemini/config/hooks.json', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-agy-'))
+    try {
+      const hooksFile = antigravityHooksPath(home)
+      mkdirSync(join(home, '.gemini', 'config'), { recursive: true })
+      writeFileSync(hooksFile, JSON.stringify({
+        'lint-checker': {
+          PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: './lint.sh' }] }],
+        },
+      }, null, 2))
+
+      const res = agyAdapter.installHooks!({
+        homeDir: home,
+        perchHome: join(home, '.perch'),
+        bunPath: '/opt/bun',
+        hookScriptPath: '/opt/hook.ts',
+        permissionTimeout: 600,
+      })
+      expect(res.changed).toBe(true)
+      const installed = JSON.parse(readFileSync(hooksFile, 'utf8'))
+      expect(installed['lint-checker']).toBeDefined()
+      expect(installed.perch.enabled).toBe(true)
+      expect(installed.perch.SessionStart[0].command).toContain('--adapter antigravity start')
+      expect(installed.perch.PreToolUse[0].matcher).toBe('*')
+
+      const un = antigravityAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch') })
+      expect(un.removed).toBe(true)
+      const after = JSON.parse(readFileSync(hooksFile, 'utf8'))
+      expect(after['lint-checker']).toBeDefined()
+      expect(after.perch).toBeUndefined()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('normalizes camelCase payloads, detects agy vs antigravity, deduplicates PreInvocation, and gates mutating tools', () => {
+    const cliStart = agyAdapter.normalizeHook({
+      event: 'start',
+      raw: {
+        conversationId: 'conv-1',
+        cwd: '/work/app',
+        transcriptPath: '/Users/me/.gemini/antigravity-cli/transcript.jsonl',
+      },
+      env: { PERCH_KEYS: '/tmp/agy.sock', PERCH_AGENT: 'agy' },
+    })
+    expect(cliStart?.payload).toMatchObject({
+      session_id: 'conv-1',
+      cwd: '/work/app',
+      agent: 'agy',
+      agent_desktop: false,
+      keys: '/tmp/agy.sock',
+    })
+
+    const ideStart = antigravityAdapter.normalizeHook({
+      event: 'start',
+      raw: {
+        conversationId: 'conv-ide-1',
+        workspacePaths: ['/work/ide-app'],
+        transcriptPath: '/Users/me/.gemini/antigravity-ide/transcript.jsonl',
+      },
+      env: {},
+    })
+    expect(ideStart?.payload).toMatchObject({
+      session_id: 'conv-ide-1',
+      cwd: '/work/ide-app',
+      agent: 'antigravity',
+      agent_desktop: true,
+      keys: null,
+    })
+
+    // PreInvocation: only invocationNum <= 1 emits /hook/prompt
+    const firstInv = antigravityAdapter.normalizeHook({
+      event: 'prompt',
+      raw: { conversationId: 'conv-1', cwd: '/work', lastUserInput: 'fix tests', invocationNum: 1 },
+      env: {},
+    })
+    expect(firstInv?.perchEvent).toBe('prompt')
+    expect(firstInv?.payload.text).toBe('fix tests')
+
+    const secondInv = antigravityAdapter.normalizeHook({
+      event: 'prompt',
+      raw: { conversationId: 'conv-1', cwd: '/work', lastUserInput: 'fix tests', invocationNum: 2 },
+      env: {},
+    })
+    expect(secondInv).toBeNull()
+
+    // PreToolUse: mutating tool gates permission, read-only tool does not
+    const runCmd = agyAdapter.normalizeHook({
+      event: 'tool',
+      raw: {
+        conversationId: 'conv-1',
+        cwd: '/work',
+        toolCall: { id: 't1', name: 'run_command', args: { CommandLine: 'bun test' } },
+      },
+      env: {},
+    })
+    expect(runCmd?.alsoCheckPermission).toBe(true)
+    expect(runCmd?.payload.tool_name).toBe('run_command')
+    expect(runCmd?.payload.tool_input).toEqual({ CommandLine: 'bun test' })
+
+    const readTool = agyAdapter.normalizeHook({
+      event: 'tool',
+      raw: {
+        conversationId: 'conv-1',
+        cwd: '/work',
+        toolCall: { id: 't2', name: 'read_file', args: { Path: '/a.ts' } },
+      },
+      env: {},
+    })
+    expect(readTool?.alsoCheckPermission).toBe(false)
+
+    // Permission formatting
+    expect(antigravityAdapter.formatPermissionOutput({ behavior: 'allow' }, { event: 'tool', raw: {}, env: {} }))
+      .toEqual({ decision: 'allow' })
+    expect(antigravityAdapter.formatPermissionOutput({ behavior: 'deny', message: 'no' }, { event: 'tool', raw: {}, env: {} }))
+      .toEqual({ decision: 'deny', reason: 'no' })
+    expect(antigravityAdapter.formatPermissionOutput(null, { event: 'tool', raw: {}, env: {} }))
+      .toEqual({ decision: 'ask' })
+  })
+})
+
+describe('end-to-end hook.ts against Watcher', () => {
+  async function startTestWatcher() {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-e2e-adapter-'))
+    const sock = join(dir, 'watcher.sock')
+    const w = new Watcher(join(dir, 'perch.db'), { home: dir })
+    const server = Bun.serve({
+      unix: sock,
+      fetch: async (req) => {
+        const path = new URL(req.url).pathname
+        const b = req.method === 'POST' ? await req.json() : {}
+        const json = (x: unknown) => Response.json(x)
+        switch (path) {
+          case '/status': return json({ ok: true })
+          case '/version': return json({ protocol: 4 })
+          case '/hook/start': return json(w.sessionStart(b) ?? {})
+          case '/hook/stop': return json((await w.stop(b)) ?? {})
+          case '/hook/prompt': return json(w.userPrompt(b) ?? {})
+          case '/hook/tool': return json(w.activity(b) ?? {})
+          case '/hook/result': return json(w.answeredAtLaptop(b) ?? {})
+          case '/hook/end': return json({ ok: w.endFromHook(b) })
+          case '/hook/permission':
+            return b?.poll === true
+              ? json(await w.startPermission({ ...b, signal: req.signal }))
+              : json({ decision: await w.permission(b, req.signal) })
+          default: return new Response('not found', { status: 404 })
+        }
+      },
+    })
+    const runHook = (args: string[], stdinObj: unknown, env: Record<string, string> = {}) => {
+      const proc = Bun.spawn([process.execPath, hookScriptPath, ...args], {
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { ...process.env, PERCH_HOME: dir, PERCH_PERMISSION_TIMEOUT: '15', ...env },
+      })
+      proc.stdin.write(JSON.stringify(stdinObj))
+      proc.stdin.end()
+      return proc
+    }
+    return { dir, w, server, runHook, cleanup: () => { server.stop(true); w.db.close(); rmSync(dir, { recursive: true, force: true }) } }
+  }
+
+  test('Codex hook lifecycle emits agent=codex and handles away-mode permission allow/block', async () => {
+    const env = await startTestWatcher()
+    try {
+      // Start session (Codex CLI)
+      const pStart = env.runHook(
+        ['--adapter', 'codex', 'start'],
+        { session_id: 'cx-e2e', cwd: '/repo/codex' },
+        { PERCH_KEYS: '/tmp/fake.sock', PERCH_AGENT: 'codex', PERCH_AGENT_DESKTOP: '0' },
+      )
+      expect(await pStart.exited).toBe(0)
+
+      const outbox = env.w.db.query('select json from outbox order by seq').all() as { json: string }[]
+      const startMsg = outbox.map((r) => JSON.parse(r.json)).find((m) => m.type === 'session_start')
+      expect(startMsg.body.agent).toBe('codex')
+      expect(startMsg.body.agent_desktop).toBe(false)
+
+      // Away mode + permission deny -> Codex receives { decision: 'block', reason }
+      env.w.away = true
+      const pPerm = env.runHook(
+        ['--adapter', 'codex', 'permission'],
+        { session_id: 'cx-e2e', cwd: '/repo/codex', tool_name: 'Bash', tool_input: { command: 'rm -rf /' } },
+        { PERCH_KEYS: '/tmp/fake.sock', PERCH_AGENT: 'codex', PERCH_AGENT_DESKTOP: '0' },
+      )
+
+      // Wait for pending_perms row, then answer deny from phone
+      let reqId = ''
+      for (let i = 0; i < 40 && !reqId; i++) {
+        await Bun.sleep(25)
+        const row = env.w.db.query('select id from pending_perms where session_id = ?').get('cx-e2e') as { id: string } | null
+        if (row) reqId = row.id
+      }
+      expect(reqId).not.toBe('')
+      env.w.receive({
+        id: 'dec-1',
+        ts: new Date().toISOString(),
+        type: 'decision',
+        session_id: 'cx-e2e',
+        body: { request_id: reqId, behavior: 'deny', message: 'Blocked on phone' },
+      })
+
+      expect(await pPerm.exited).toBe(0)
+      const stdout = await new Response(pPerm.stdout).text()
+      expect(JSON.parse(stdout.trim())).toEqual({ decision: 'block', reason: 'Blocked on phone' })
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  test('Antigravity desktop hook emits agent=antigravity, agent_desktop=true, gates PreToolUse when away, and rejects PTY typing', async () => {
+    const env = await startTestWatcher()
+    try {
+      const pStart = env.runHook(
+        ['--adapter', 'antigravity', 'start'],
+        {
+          conversationId: 'ag-desk-1',
+          cwd: '/repo/ide',
+          transcriptPath: '/Users/me/.gemini/antigravity-ide/transcript.jsonl',
+        },
+        {},
+      )
+      expect(await pStart.exited).toBe(0)
+
+      const outbox = env.w.db.query('select json from outbox order by seq').all() as { json: string }[]
+      const startMsg = outbox.map((r) => JSON.parse(r.json)).find((m) => m.type === 'session_start')
+      expect(startMsg.body.agent).toBe('antigravity')
+      expect(startMsg.body.agent_desktop).toBe(true)
+
+      // Away mode + PreToolUse(run_command) -> allow from phone -> { decision: 'allow' }
+      env.w.away = true
+      const pTool = env.runHook(
+        ['--adapter', 'antigravity', 'tool'],
+        {
+          conversationId: 'ag-desk-1',
+          cwd: '/repo/ide',
+          transcriptPath: '/Users/me/.gemini/antigravity-ide/transcript.jsonl',
+          toolCall: { id: 'tc-1', name: 'run_command', args: { CommandLine: 'bun test' } },
+        },
+        {},
+      )
+
+      let reqId = ''
+      for (let i = 0; i < 40 && !reqId; i++) {
+        await Bun.sleep(25)
+        const row = env.w.db.query('select id from pending_perms where session_id = ?').get('ag-desk-1') as { id: string } | null
+        if (row) reqId = row.id
+      }
+      expect(reqId).not.toBe('')
+      env.w.receive({
+        id: 'dec-2',
+        ts: new Date().toISOString(),
+        type: 'decision',
+        session_id: 'ag-desk-1',
+        body: { request_id: reqId, behavior: 'allow' },
+      })
+
+      expect(await pTool.exited).toBe(0)
+      const stdout = await new Response(pTool.stdout).text()
+      expect(JSON.parse(stdout.trim())).toEqual({ decision: 'allow' })
+
+      // Attempting to send a phone prompt to a desktop session fails cleanly without PTY
+      env.w.receive({
+        id: 'msg-desk-1',
+        ts: new Date().toISOString(),
+        type: 'prompt',
+        session_id: 'ag-desk-1',
+        body: { text: 'hello desktop' },
+      })
+      await env.w.flush('ag-desk-1')
+      const failed = (env.w.db.query('select json from outbox order by seq').all() as { json: string }[])
+        .map((r) => JSON.parse(r.json))
+        .find((m) => m.type === 'delivery_failed')
+      expect(failed?.body?.error).toBe('desktop session does not accept typed prompts')
+    } finally {
+      env.cleanup()
+    }
+  })
+})

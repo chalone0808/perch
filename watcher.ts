@@ -1192,7 +1192,10 @@ export class Watcher {
     const path = this.read.get(session)?.path
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
-    if (!(await this.type(session, [paste(text), '\r']))) return fail('session ended')
+    if (!(await this.type(session, [paste(text), '\r']))) {
+      const row = this.db.query('select keys, agent_desktop from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number } | null
+      return fail(row && row.keys === null && row.agent_desktop === 1 ? 'desktop session does not accept typed prompts' : 'session ended')
+    }
     if (path && !(await this.accepted(path, from, text))) {
       await this.type(session, ['\r'])
       if (!(await this.accepted(path, from, text))) return fail('not taken')

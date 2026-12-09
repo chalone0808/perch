@@ -1,0 +1,227 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type {
+  AgentAdapter,
+  HookConfigOptions,
+  HookInvocationContext,
+  InstallHooksOptions,
+  LaunchSpec,
+  LaunchSpecOptions,
+  NormalizedHookResult,
+  PermissionDecision,
+} from './types'
+
+const HOOK_KEY = 'perch'
+const MARKER = '--adapter antigravity'
+
+// Mutating / shell tools gated through Perch's away-mode approval flow on PreToolUse.
+// Read-only tools are still logged via /hook/tool without prompting the phone.
+const GATED_TOOLS = new Set([
+  'run_command',
+  'send_command_input',
+  'write_file',
+  'write_to_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+])
+
+const hookCmd = (opts: HookConfigOptions, event: string) =>
+  `"${opts.bunPath}" "${opts.hookScriptPath}" ${MARKER} ${event}`
+
+export function antigravityHooksPath(homeDir: string): string {
+  return join(homeDir, '.gemini', 'config', 'hooks.json')
+}
+
+function readJsonFile(path: string): Record<string, any> {
+  if (!existsSync(path)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function detectAntigravityFlavor(
+  raw: Record<string, any>,
+  env: Record<string, string | undefined>,
+): { agent: 'agy' | 'antigravity'; agent_desktop: boolean } {
+  if (env.PERCH_AGENT === 'agy') return { agent: 'agy', agent_desktop: false }
+  if (env.PERCH_AGENT === 'antigravity') return { agent: 'antigravity', agent_desktop: true }
+  const transcript = typeof raw.transcriptPath === 'string' ? raw.transcriptPath : ''
+  if (transcript.includes('antigravity-cli')) return { agent: 'agy', agent_desktop: false }
+  if (transcript.includes('antigravity-ide') || transcript.includes('/antigravity/')) {
+    return { agent: 'antigravity', agent_desktop: true }
+  }
+  return env.PERCH_KEYS
+    ? { agent: 'agy', agent_desktop: false }
+    : { agent: 'antigravity', agent_desktop: true }
+}
+
+function buildAntigravityHookEntry(opts: HookConfigOptions): Record<string, unknown> {
+  return {
+    enabled: true,
+    SessionStart: [{ type: 'command', command: hookCmd(opts, 'start'), timeout: 10 }],
+    PreInvocation: [{ type: 'command', command: hookCmd(opts, 'prompt'), timeout: 10 }],
+    PreToolUse: [
+      {
+        matcher: '*',
+        hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: opts.permissionTimeout }],
+      },
+    ],
+    PostToolUse: [
+      {
+        matcher: '*',
+        hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }],
+      },
+    ],
+    Stop: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }],
+  }
+}
+
+function installAntigravityHooks(opts: InstallHooksOptions): { configPath: string; changed: boolean } {
+  const configPath = antigravityHooksPath(opts.homeDir)
+  mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 })
+  const existing = readJsonFile(configPath)
+  const next = { ...existing, [HOOK_KEY]: buildAntigravityHookEntry(opts) }
+  const serialized = JSON.stringify(next, null, 2) + '\n'
+  const before = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+  if (before !== serialized) writeFileSync(configPath, serialized)
+  return { configPath, changed: before !== serialized }
+}
+
+function uninstallAntigravityHooks(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean } {
+  const configPath = antigravityHooksPath(opts.homeDir)
+  if (!existsSync(configPath)) return { configPath, removed: false }
+  const existing = readJsonFile(configPath)
+  if (!(HOOK_KEY in existing)) return { configPath, removed: false }
+  delete existing[HOOK_KEY]
+  writeFileSync(configPath, JSON.stringify(existing, null, 2) + '\n')
+  return { configPath, removed: true }
+}
+
+function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookResult | null {
+  const { event, raw, env } = ctx
+  const session_id = typeof raw.conversationId === 'string'
+    ? raw.conversationId
+    : typeof raw.session_id === 'string'
+      ? raw.session_id
+      : ''
+  if (!session_id) return null
+
+  const { agent, agent_desktop } = detectAntigravityFlavor(raw, env)
+  const cwd = typeof raw.cwd === 'string'
+    ? raw.cwd
+    : Array.isArray(raw.workspacePaths) && typeof raw.workspacePaths[0] === 'string'
+      ? raw.workspacePaths[0]
+      : ''
+  const transcript = typeof raw.transcriptPath === 'string'
+    ? raw.transcriptPath
+    : typeof raw.transcript_path === 'string'
+      ? raw.transcript_path
+      : null
+  const base = {
+    session_id,
+    cwd,
+    keys: agent_desktop ? null : (env.PERCH_KEYS ?? null),
+    transcript,
+    agent,
+    agent_desktop,
+  }
+
+  switch (event) {
+    case 'start':
+      return { perchEvent: 'start', payload: base, defaultOutput: {} }
+    case 'prompt': {
+      // PreInvocation runs before every model call in a turn; only record the user's prompt once.
+      if (typeof raw.invocationNum === 'number' && raw.invocationNum > 1) return null
+      const text = typeof raw.lastUserInput === 'string' ? raw.lastUserInput : ''
+      if (!text) return null
+      return { perchEvent: 'prompt', payload: { ...base, text }, defaultOutput: {} }
+    }
+    case 'tool': {
+      const tool_name = typeof raw.toolCall?.name === 'string'
+        ? raw.toolCall.name
+        : typeof raw.tool_name === 'string'
+          ? raw.tool_name
+          : 'tool'
+      const tool_input = raw.toolCall?.args ?? raw.tool_input ?? {}
+      const gate = env.PERCH_AGY_GATE_ALL === '1' || GATED_TOOLS.has(tool_name)
+      return {
+        perchEvent: 'tool',
+        payload: { ...base, tool_name, tool_input },
+        alsoCheckPermission: gate,
+        defaultOutput: { decision: 'ask' },
+      }
+    }
+    case 'result': {
+      const tool_name = typeof raw.toolCall?.name === 'string'
+        ? raw.toolCall.name
+        : typeof raw.tool_name === 'string'
+          ? raw.tool_name
+          : undefined
+      return { perchEvent: 'result', payload: { ...base, tool_name }, defaultOutput: {} }
+    }
+    case 'stop':
+      return { perchEvent: 'stop', payload: { ...base, text: '' }, defaultOutput: { decision: 'stop' } }
+    default:
+      return null
+  }
+}
+
+function formatAntigravityPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
+  if (!decision) return { decision: 'ask' }
+  if (decision.behavior === 'deny') {
+    return {
+      decision: 'deny',
+      reason: decision.message ?? 'Denied from phone',
+    }
+  }
+  const out: Record<string, unknown> = { decision: 'allow' }
+  if (decision.updatedInput && typeof decision.updatedInput === 'object') {
+    out.overwrite = decision.updatedInput
+  }
+  return out
+}
+
+/** Antigravity IDE / Antigravity 2.0 (desktop, global ~/.gemini/config/hooks.json, no PTY). */
+export const antigravityAdapter: AgentAdapter = {
+  id: 'antigravity',
+  command: 'antigravity',
+  displayName: 'Antigravity IDE',
+  isDesktop: true,
+  supportsPty: false,
+  normalizeHook: normalizeAntigravityHook,
+  formatPermissionOutput: formatAntigravityPermissionOutput,
+  buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
+  installHooks: installAntigravityHooks,
+  uninstallHooks: uninstallAntigravityHooks,
+}
+
+/** Antigravity CLI (`agy`, PTY-backed, shares ~/.gemini/config/hooks.json). */
+export const agyAdapter: AgentAdapter = {
+  id: 'agy',
+  command: 'agy',
+  displayName: 'Antigravity CLI (agy)',
+  isDesktop: false,
+  supportsPty: true,
+  normalizeHook: normalizeAntigravityHook,
+  formatPermissionOutput: formatAntigravityPermissionOutput,
+  buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
+  installHooks: installAntigravityHooks,
+  uninstallHooks: uninstallAntigravityHooks,
+  buildLaunchSpec(opts: LaunchSpecOptions): LaunchSpec {
+    installAntigravityHooks(opts)
+    return {
+      bin: 'agy',
+      args: opts.args,
+      env: {
+        ...process.env,
+        PERCH_KEYS: opts.keysSock,
+        PERCH_AGENT: 'agy',
+        PERCH_AGENT_DESKTOP: '0',
+      },
+    }
+  },
+}

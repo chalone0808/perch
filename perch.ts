@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
 // perch claude [args...]       start claude with phone hooks attached (this launch only)
+// perch codex [args...|install|uninstall]        start Codex CLI in a Perch PTY, or install user hooks (also covers Codex Desktop)
+// perch agy [args...|install|uninstall]          start Antigravity CLI (agy) in a Perch PTY, or install user hooks
+// perch antigravity [install|uninstall]          install/remove global hooks for Antigravity IDE / 2.0 (desktop, no PTY)
 // perch pair <server> <code>    connect this laptop to a relay (code from the phone: Settings -> Add a Laptop)
 // perch unpair                 remove this laptop from the relay (local history stays here)
 // perch update                 git pull this client checkout, then reload the watcher
@@ -11,13 +14,14 @@
 // perch send <session> <text>  inject a phone message locally (testing without a server)
 import { mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, openSync, existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { hostname } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { HOME, SOCK, resetCursor, clearRelayKv, hasLocalPhones, readLocalConfig } from './watcher'
 import { Keys, fingerprint } from './e2e'
 import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
 import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
+import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, type AgentAdapter } from './adapters'
 
 const [cmd, ...args] = process.argv.slice(2)
 // How long a phone approval stays answerable. Seven days by default; override with
@@ -27,7 +31,7 @@ const permissionTimeout = (() => {
   const n = Number(process.env.PERCH_PERMISSION_TIMEOUT)
   return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MAX_HOOK_TIMEOUT) : 7 * 24 * 3600
 })()
-const hook = (event: string) => `"${process.execPath}" "${new URL('./hook.ts', import.meta.url).pathname}" ${event}`
+const hookScriptPath = new URL('./hook.ts', import.meta.url).pathname
 const call = (path: string, body?: unknown) =>
   fetch(`http://perch${path}`, { unix: SOCK, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) })
     .then((r) => r.json())
@@ -40,64 +44,18 @@ const callOrNull = (path: string, body?: unknown) =>
     .then((r) => (r.ok ? r.json() : null)).catch(() => null)
 
 switch (cmd) {
-  case 'claude': {
-    mkdirSync(HOME, { recursive: true, mode: 0o700 })
-    const settings = `${HOME}/hooks.json`
-    writeFileSync(settings, JSON.stringify({
-      hooks: {
-        SessionStart: [{ hooks: [{ type: 'command', command: hook('start') }] }],
-        SessionEnd: [{ hooks: [{ type: 'command', command: hook('end') }] }],
-        Stop: [{ hooks: [{ type: 'command', command: hook('stop') }] }],
-        UserPromptSubmit: [{ hooks: [{ type: 'command', command: hook('prompt') }] }],
-        PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hook('tool'), timeout: 10 }] }],
-        // Interactive dialogs answered in the terminal leave their PermissionRequest hook polling;
-        // the tool completing tells the watcher to close the phone card as answered-at-the-laptop.
-        PostToolUse: [{ matcher: 'AskUserQuestion|ExitPlanMode', hooks: [{ type: 'command', command: hook('result'), timeout: 10 }] }],
-        // Longest a phone answer can take: 7 days by default. After that the hook is cancelled, the
-        // terminal prompt takes over, and the phone is told the request expired. Switching to Home
-        // releases pending requests to the terminal immediately.
-        PermissionRequest: [{ hooks: [{ type: 'command', command: hook('permission'), timeout: permissionTimeout }] }],
-      },
-    }, null, 2))
-    // Run claude in a pseudo-terminal we own (like tmux does), so the phone can press Esc or type /compact.
-    // The same output feeds a small screen model: `GET /screen` on the private socket lets the
-    // phone see terminal menus (for example /rewind's checkpoints) that exist only on screen.
-    mkdirSync(`${HOME}/keys`, { recursive: true, mode: 0o700 })
-    const keysSock = `${HOME}/keys/${process.pid}.sock`
-    const { stdin, stdout } = process
-    const view = new TerminalScreen(stdout.columns ?? 80, stdout.rows ?? 24)
-    const proc = Bun.spawn(['claude', '--settings', settings, ...args], {
-      env: { ...process.env, PERCH_KEYS: keysSock, PERCH_AGENT: 'claude' },
-      terminal: {
-        cols: stdout.columns ?? 80,
-        rows: stdout.rows ?? 24,
-        data: (_t, d) => { view.writeBytes(d); stdout.write(d) },
-      },
-    })
-    const term = proc.terminal!
-    const keys = Bun.serve({
-      unix: keysSock,
-      fetch: async (req) => {
-        if (req.method === 'GET' && new URL(req.url).pathname === '/screen') {
-          return Response.json(view.snapshot())
-        }
-        term.write(await req.text())
-        return new Response('ok')
-      },
-    })
-    chmodSync(keysSock, 0o600) // only this user can type into the session
-    if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
-    stdin.on('data', (d) => term.write(d))
-    stdout.on('resize', () => {
-      term.resize(stdout.columns, stdout.rows)
-      view.resize(stdout.columns, stdout.rows)
-    })
-    const code = await proc.exited
-    if (stdin.isTTY) stdin.setRawMode(false)
-    keys.stop(true)
-    rmSync(keysSock, { force: true })
-    process.exit(code)
-  }
+  case 'claude':
+    await launchWithAdapter(claudeAdapter, args)
+    break
+  case 'codex':
+    await handleAdapterCommand(codexAdapter, args)
+    break
+  case 'agy':
+    await handleAdapterCommand(agyAdapter, args)
+    break
+  case 'antigravity':
+    await handleAdapterCommand(antigravityAdapter, args)
+    break
   case 'restart':
     if (!(await restartWatcher())) process.exit(1)
     break
@@ -291,8 +249,93 @@ switch (cmd) {
     process.exit(1)
   }
   default:
-    console.error('usage: perch claude [args] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | status | version | away | home | send <session> <text>')
+    console.error('usage: perch claude|codex|agy [args] | antigravity [install|uninstall] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | status | version | away | home | send <session> <text>')
     process.exit(1)
+}
+
+async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
+  const sub = cmdArgs[0]
+  if (sub === 'uninstall') {
+    if (!adapter.uninstallHooks) {
+      console.error(`${adapter.displayName} uses per-session hooks; nothing to uninstall`)
+      process.exit(1)
+    }
+    const res = adapter.uninstallHooks({ homeDir: homedir(), perchHome: HOME })
+    console.log(res.removed ? `removed Perch hooks from ${res.configPath}` : `no Perch hooks found in ${res.configPath}`)
+    return
+  }
+  if (!adapter.supportsPty || sub === 'install') {
+    if (!adapter.installHooks) {
+      console.error(`${adapter.displayName} does not support user-level hook installation`)
+      process.exit(1)
+    }
+    const res = adapter.installHooks({
+      homeDir: homedir(),
+      perchHome: HOME,
+      bunPath: process.execPath,
+      hookScriptPath,
+      permissionTimeout,
+    })
+    await ensureWatcher()
+    console.log(`${res.changed ? 'installed' : 'verified'} ${adapter.displayName} hooks in ${res.configPath}`)
+    if (adapter.isDesktop) {
+      console.log('desktop sessions report approvals and status/messages (no PTY for typed prompts)')
+    }
+    return
+  }
+  await launchWithAdapter(adapter, cmdArgs)
+}
+
+async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
+  if (!adapter.buildLaunchSpec) {
+    console.error(`${adapter.displayName} cannot be launched in a PTY`)
+    process.exit(1)
+  }
+  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  mkdirSync(`${HOME}/keys`, { recursive: true, mode: 0o700 })
+  const keysSock = `${HOME}/keys/${process.pid}.sock`
+  const spec = adapter.buildLaunchSpec({
+    args: cmdArgs,
+    homeDir: homedir(),
+    perchHome: HOME,
+    keysSock,
+    bunPath: process.execPath,
+    hookScriptPath,
+    permissionTimeout,
+  })
+  const { stdin, stdout } = process
+  const view = new TerminalScreen(stdout.columns ?? 80, stdout.rows ?? 24)
+  const proc = Bun.spawn([spec.bin, ...spec.args], {
+    env: spec.env,
+    terminal: {
+      cols: stdout.columns ?? 80,
+      rows: stdout.rows ?? 24,
+      data: (_t, d) => { view.writeBytes(d); stdout.write(d) },
+    },
+  })
+  const term = proc.terminal!
+  const keys = Bun.serve({
+    unix: keysSock,
+    fetch: async (req) => {
+      if (req.method === 'GET' && new URL(req.url).pathname === '/screen') {
+        return Response.json(view.snapshot())
+      }
+      term.write(await req.text())
+      return new Response('ok')
+    },
+  })
+  chmodSync(keysSock, 0o600) // only this user can type into the session
+  if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
+  stdin.on('data', (d) => term.write(d))
+  stdout.on('resize', () => {
+    term.resize(stdout.columns, stdout.rows)
+    view.resize(stdout.columns, stdout.rows)
+  })
+  const code = await proc.exited
+  if (stdin.isTTY) stdin.setRawMode(false)
+  keys.stop(true)
+  rmSync(keysSock, { force: true })
+  process.exit(code)
 }
 
 async function startWatcher(): Promise<boolean> {
