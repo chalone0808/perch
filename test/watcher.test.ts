@@ -209,6 +209,25 @@ test('a non-Claude inline-shell prompt is delivered using that adapter’s prefi
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
 })
 
+test('agy prompts are delivered on successful typing while its transcript lags', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-agy-'))
+  const transcript = join(dir, 'transcript.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  w.keyDelay = 0
+  w.acceptWait = 100
+  w.keys = async (_sock, data) => { sent.push(data); return true }
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
+  w.receive(msg('presence', { away: true }, null as any))
+  w.receive(msg('prompt', { text: 'hello agy' }))
+  await Bun.sleep(50)
+  const types = out(w).map((m) => m.type)
+  expect(types).toContain('delivered')
+  expect(types).not.toContain('delivery_failed')
+  expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
 test('desktop sessions appear in new-phone snapshots and can end without a PTY', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })

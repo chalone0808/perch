@@ -1239,10 +1239,12 @@ export class Watcher {
     const firstText = typeof queued[0]?.text === 'string' ? queued[0].text.trimStart() : ''
     const inlineShell = shellPrefixes.some((prefix) => firstText.startsWith(prefix))
     const typedShell = inlineShell && adapter?.inlineShellAcceptance === 'typed'
+    const typedPrompt = adapter?.promptAcceptance === 'typed'
     // Keystrokes reaching the terminal don't mean the agent took them (its input may not have had
     // focus, or the Enter was swallowed). Agents record accepted prompts in their transcript, so
     // wait for that; press Enter once more in case the text sits unsubmitted, then give up loudly.
-    // Inline-shell prompts that have no transcript acknowledgment use the adapter's typed mode.
+    // Adapters that write transcripts too late, or whose inline shell leaves no transcript record,
+    // trust successful terminal input instead.
     const path = this.read.get(session)?.path
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
@@ -1252,7 +1254,7 @@ export class Watcher {
         ? 'desktop session does not accept typed prompts'
         : 'session ended')
     }
-    if (!typedShell && path && !(await this.accepted(path, from, text, shellPrefixes))) {
+    if (!typedPrompt && !typedShell && path && !(await this.accepted(path, from, text, shellPrefixes))) {
       await this.type(session, ['\r'])
       if (!(await this.accepted(path, from, text, shellPrefixes))) return fail('not taken')
     }

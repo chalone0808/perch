@@ -98,6 +98,12 @@ export interface AgentAdapter {
    * no other acknowledgment. Defaults to `transcript`.
    */
   readonly inlineShellAcceptance?: 'transcript' | 'typed'
+  /**
+   * How a typed prompt is acknowledged. Agents that write their transcript only after the
+   * turn ends (Antigravity) cannot confirm a prompt while it is running, so they use `typed`:
+   * successful terminal input is treated as delivered. Defaults to `transcript`.
+   */
+  readonly promptAcceptance?: 'transcript' | 'typed'
 
   /** Translate an incoming hook payload into a Perch watcher request, or `null` to ignore. */
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null
