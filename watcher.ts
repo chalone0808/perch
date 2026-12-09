@@ -802,13 +802,16 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
     const anchorStarted = anchor?.started ?? existing?.anchor_started ?? null
-    const phoneOwned = existing?.phone_owned ?? 0
+    // Only a re-fired start from the same launcher socket in the same folder (compact/resume) keeps
+    // phone ownership. A different keys socket is a new process and needs a fresh phone start.
+    const phoneOwned = existing?.phone_owned === 1 && keys !== null &&
+      existing.keys === keys && existing.cwd === cwd ? 1 : 0
     this.db.run(
       `insert or replace into sessions
         (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned)

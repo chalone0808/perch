@@ -121,6 +121,10 @@ describe('watcher start/end flow', () => {
       w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '4321.sock'), agent: 'claude', source: 'compact' })
       expect((w.db.query('select phone_owned from sessions where id = ?').get('s1') as any).phone_owned).toBe(1)
       expect(w.canDrive('s1')).toBe(true)
+      // A start from a different launcher socket is not a continuation.
+      w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '9999.sock'), agent: 'claude' })
+      expect((w.db.query('select phone_owned from sessions where id = ?').get('s1') as any).phone_owned).toBe(0)
+      expect(w.canDrive('s1')).toBe(false)
     } finally {
       rmSync(home, { recursive: true, force: true })
       rmSync(root, { recursive: true, force: true })
