@@ -14,7 +14,17 @@ function parseArgs(argv: string[]): { adapterName?: string; event?: string } {
 }
 
 const { adapterName, event } = parseArgs(process.argv.slice(2))
-if (!event || existsSync(`${HOME}/paused`)) process.exit(0) // pause switch: touch ~/.perch/paused
+if (!event) process.exit(0)
+const adapter = resolveHookAdapter(adapterName, process.env)
+// Antigravity's PreToolUse hook is the approval gate; a missing decision fails open there.
+// If anything prevents us from producing one, ask locally instead.
+const antigravityTool = event === 'tool' && (adapter.id === 'antigravity' || adapter.id === 'agy')
+const failClosed = () => {
+  if (!antigravityTool) return
+  const out = adapter.formatPermissionOutput(null, { event, raw: {}, env: process.env })
+  if (out) console.log(JSON.stringify(out))
+}
+if (existsSync(`${HOME}/paused`)) { failClosed(); process.exit(0) } // pause switch: touch ~/.perch/paused
 
 const call = async (path: string, body?: unknown, opts: { timeout?: number } = {}) => {
   const res = await fetch(`http://perch${path}`, {
@@ -81,15 +91,17 @@ async function ensureWatcher() {
 
 try {
   const raw = await Bun.stdin.json()
-  const adapter = resolveHookAdapter(adapterName, process.env)
   const ctx = { event, raw, env: process.env }
   const normalized = adapter.normalizeHook(ctx)
-  if (!normalized) process.exit(0)
+  if (!normalized) { failClosed(); process.exit(0) }
 
   const { perchEvent, payload, alsoCheckPermission, defaultOutput } = normalized
   const { session_id, cwd, keys, transcript } = payload
 
   switch (perchEvent) {
+    case 'noop':
+      if (defaultOutput) console.log(JSON.stringify(defaultOutput))
+      break
     case 'start':
       await ensureWatcher()
       await call('/hook/start', {
@@ -144,5 +156,5 @@ try {
       break
     }
   }
-} catch {}
+} catch { failClosed() }
 process.exit(0)

@@ -187,7 +187,7 @@ app.
 - The relay never sees message bodies; it stores sealed envelopes and routing
   metadata only.
 - The terminal screen view and key endpoint live on the same 0600 per-session
-  socket as `perch claude`'s keystrokes; only your user can read or use them.
+  socket as the agent launcher's keystrokes; only your user can read or use them.
 
 ## Tests
 

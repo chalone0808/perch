@@ -185,7 +185,7 @@ test('transcriptTook strips any adapter-declared inline-shell prefix', () => {
   expect(transcriptTook(path, 0, '$ git status', ['$'])).toBe(true)
 })
 
-test('a non-Claude inline-shell prompt is delivered using that adapter’s prefixes', async () => {
+test('Codex inline-shell commands are delivered on successful typing', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perch-codex-shell-'))
   const transcript = join(dir, 's1.jsonl')
   writeFileSync(transcript, '')
@@ -213,6 +213,14 @@ test('a non-Claude inline-shell prompt is delivered using that adapter’s prefi
   expect(types).toContain('delivered')
   expect(types).not.toContain('delivery_failed')
   expect(sent.filter((k) => k === '\r')).toHaveLength(1)
+})
+
+test('reconcile ends a desktop session after a day without activity', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true })
+  w.db.run(`update sessions set updated = ? where id = 'desk'`, [new Date(Date.now() - w.desktopIdleMs - 60_000).toISOString()])
+  w.reconcile()
+  expect(out(w).map((m) => m.type)).toContain('session_end')
 })
 
 test('agy replies are read from the transcript written after Stop', async () => {
@@ -249,26 +257,43 @@ test('Antigravity Stop reads the final reply already in the transcript', async (
   expect(reply?.body.partial).toBe(false)
 })
 
-test('agy prompts are delivered on successful typing while its transcript lags', async () => {
+test('agy prompts are delivered when the prompt hook confirms them', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perch-agy-'))
   const transcript = join(dir, 'transcript.jsonl')
   writeFileSync(transcript, '')
   const w = new Watcher(':memory:', { home: HOME })
-  const sent: string[] = []
   w.keyDelay = 0
-  w.acceptWait = 100
-  w.keys = async (_sock, data) => { sent.push(data); return true }
+  w.acceptWait = 300
+  w.keys = async () => true
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
   w.receive(msg('presence', { away: true }, null as any))
   w.receive(msg('prompt', { text: 'hello agy' }))
   await Bun.sleep(50)
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'hello agy', keys: '/tmp/k.sock' })
+  await Bun.sleep(400)
   const types = out(w).map((m) => m.type)
   expect(types).toContain('delivered')
   expect(types).not.toContain('delivery_failed')
-  expect(sent.filter((k) => k === '\r')).toHaveLength(1)
 })
 
-test('desktop sessions appear in new-phone snapshots and can end without a PTY', async () => {
+test('agy prompts fail visibly when neither the transcript nor hook confirms them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-agy-'))
+  const transcript = join(dir, 'transcript.jsonl')
+  writeFileSync(transcript, '')
+  const w = new Watcher(':memory:', { home: HOME })
+  w.keyDelay = 0
+  w.acceptWait = 100
+  w.keys = async () => true
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
+  w.receive(msg('presence', { away: true }, null as any))
+  w.receive(msg('prompt', { text: 'hello agy' }))
+  await Bun.sleep(800)
+  const types = out(w).map((m) => m.type)
+  expect(types).toContain('delivery_failed')
+  expect(types).not.toContain('delivered')
+})
+
+test('desktop sessions appear in snapshots and honor an explicit end', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
   setPhones(w, [{ name: 'iPhone', pubkey: KEY_A, e2e: 2, phone_echo: 1 }])
@@ -1439,7 +1464,7 @@ test('terminal open without a launcher socket reports an error', async () => {
   w.receive(msg('terminal', { action: 'open' }))
   await Bun.sleep(20)
   const reply = out(w).find((m) => m.type === 'terminal_screen')
-  expect(String(reply?.body.error)).toContain('perch claude')
+  expect(String(reply?.body.error)).toContain('no Perch terminal')
   expect(w.terminalActive.has('s1')).toBe(false)
 })
 
@@ -1479,5 +1504,5 @@ test('a launcher without the menu flag is refused instead of guessing with Esc',
   expect(w.terminalActive.has('s1')).toBe(false)
   expect(sent).toEqual([])
   const reply = out(w).find((m) => m.type === 'terminal_screen')
-  expect(String(reply?.body.error)).toContain('Restart `perch claude`')
+  expect(String(reply?.body.error)).toContain('Restart the agent through Perch')
 })

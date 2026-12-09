@@ -8,6 +8,7 @@ import {
   antigravityHooksPath,
   claudeAdapter,
   codexAdapter,
+  codexHooksHint,
   codexHooksPath,
   getAdapter,
   resolveHookAdapter,
@@ -33,8 +34,8 @@ describe('adapter registry', () => {
     expect(antigravityAdapter.inlineShellPrefixes).toEqual([])
     expect(claudeAdapter.inlineShellAcceptance).toBe('transcript')
     expect(codexAdapter.inlineShellAcceptance).toBe('typed')
-    expect(agyAdapter.promptAcceptance).toBe('typed')
-    expect(antigravityAdapter.promptAcceptance).toBe('typed')
+    expect(agyAdapter.promptAcceptance).toBe('hook')
+    expect(antigravityAdapter.promptAcceptance).toBe('hook')
     expect(claudeAdapter.promptAcceptance).toBeUndefined()
   })
 })
@@ -86,6 +87,7 @@ describe('codex adapter', () => {
       writeFileSync(hooksFile, JSON.stringify({
         hooks: {
           PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-hook' }] }],
+          Legacy: { keep: true },
         },
       }, null, 2))
 
@@ -102,6 +104,7 @@ describe('codex adapter', () => {
       expect(installed.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
       expect(installed.hooks.PreToolUse[1].hooks[0].command).toContain('--adapter codex tool')
       expect(installed.hooks.PermissionRequest[0].hooks[0].timeout).toBe(600)
+      expect(installed.hooks.PostToolUse).toBeUndefined()
 
       // Idempotent second install
       const res2 = codexAdapter.installHooks!({
@@ -119,6 +122,7 @@ describe('codex adapter', () => {
       const after = JSON.parse(readFileSync(hooksFile, 'utf8'))
       expect(after.hooks.PreToolUse).toHaveLength(1)
       expect(after.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
+      expect(after.hooks.Legacy).toEqual({ keep: true })
       expect(after.hooks.SessionStart).toBeUndefined()
     } finally {
       rmSync(home, { recursive: true, force: true })
@@ -161,6 +165,22 @@ describe('codex adapter', () => {
   })
 })
 
+describe('codex hooks feature hint', () => {
+  test('warns when config.toml does not enable codex_hooks', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-codex-config-'))
+    try {
+      mkdirSync(join(home, '.codex'), { recursive: true })
+      const config = join(home, '.codex', 'config.toml')
+      writeFileSync(config, '[features]\n')
+      expect(codexHooksHint(home, {})).toContain('codex_hooks = true')
+      writeFileSync(config, '[features]\ncodex_hooks = true\n')
+      expect(codexHooksHint(home, {})).toBeNull()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('antigravity & agy adapters', () => {
   test('merges and uninstalls only the "perch" key in ~/.gemini/config/hooks.json', () => {
     const home = mkdtempSync(join(tmpdir(), 'perch-agy-'))
@@ -186,6 +206,7 @@ describe('antigravity & agy adapters', () => {
       expect(installed.perch.enabled).toBe(true)
       expect(installed.perch.SessionStart[0].command).toContain('--adapter antigravity start')
       expect(installed.perch.PreToolUse[0].matcher).toBe('*')
+      expect(installed.perch.PostToolUse).toBeUndefined()
 
       const un = antigravityAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch') })
       expect(un.removed).toBe(true)
@@ -246,7 +267,8 @@ describe('antigravity & agy adapters', () => {
       raw: { conversationId: 'conv-1', cwd: '/work', lastUserInput: 'fix tests', invocationNum: 2 },
       env: {},
     })
-    expect(secondInv).toBeNull()
+    expect(secondInv?.perchEvent).toBe('noop')
+    expect(secondInv?.defaultOutput).toEqual({})
 
     // PreToolUse: mutating tool gates permission, read-only tool does not
     const runCmd = agyAdapter.normalizeHook({
@@ -274,7 +296,7 @@ describe('antigravity & agy adapters', () => {
     expect(readTool?.alsoCheckPermission).toBe(false)
 
     // Unknown, MCP, and orchestration tools are gated (fail closed)
-    for (const name of ['call_mcp_tool', 'mcp_github_create_issue', 'manage_subagents', 'schedule', 'unknown_tool']) {
+    for (const name of ['call_mcp_tool', 'mcp_github_create_issue', 'manage_subagents', 'schedule', 'ask_question', 'unknown_tool']) {
       const gated = agyAdapter.normalizeHook({
         event: 'tool',
         raw: { conversationId: 'conv-1', cwd: '/work', toolCall: { id: 't3', name, args: {} } },
@@ -291,6 +313,25 @@ describe('antigravity & agy adapters', () => {
       .toEqual({ decision: 'deny', reason: 'no' })
     expect(antigravityAdapter.formatPermissionOutput(null, { event: 'tool', raw: {}, env: {} }))
       .toEqual({ decision: 'ask' })
+  })
+})
+
+describe('antigravity fail-closed hook', () => {
+  test('a paused Antigravity tool hook asks instead of leaving the tool ungated', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-agy-paused-'))
+    try {
+      writeFileSync(join(dir, 'paused'), '')
+      const proc = Bun.spawn([process.execPath, hookScriptPath, '--adapter', 'antigravity', 'tool'], {
+        stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+        env: { ...process.env, PERCH_HOME: dir },
+      })
+      proc.stdin.write(JSON.stringify({ conversationId: 'c1', toolCall: { name: 'run_command', args: {} } }))
+      proc.stdin.end()
+      expect(await proc.exited).toBe(0)
+      expect(JSON.parse((await new Response(proc.stdout).text()).trim())).toEqual({ decision: 'ask' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

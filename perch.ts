@@ -21,7 +21,7 @@ import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
 import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
-import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, type AgentAdapter } from './adapters'
+import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, codexHooksHint, type AgentAdapter } from './adapters'
 
 const [cmd, ...args] = process.argv.slice(2)
 // How long a phone approval stays answerable. Seven days by default; override with
@@ -35,7 +35,7 @@ const hookScriptPath = new URL('./hook.ts', import.meta.url).pathname
 const call = (path: string, body?: unknown) =>
   fetch(`http://perch${path}`, { unix: SOCK, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) })
     .then((r) => r.json())
-    .catch(() => { console.error('watcher not running (it starts with the first `perch claude` session)'); process.exit(1) })
+    .catch(() => { console.error('watcher not running (it starts with the first Perch agent session)'); process.exit(1) })
 const readConfig = (): any | null => {
   try { return JSON.parse(readFileSync(`${HOME}/config.json`, 'utf8')) } catch { return null }
 }
@@ -82,7 +82,7 @@ switch (cmd) {
     const changed = git('diff', '--name-only', before, after).stdout.toString().split('\n')
     console.log(git('log', '--oneline', `${before}..${after}`).stdout.toString().trim())
     if (changed.some((f) => f.endsWith('.ts')) && existsSync(SOCK)) await restartWatcher()
-    console.log('running `perch claude` sessions pick up hook changes when restarted')
+    console.log('running agent sessions pick up hook changes when restarted')
     break
   }
   case 'status':
@@ -265,6 +265,10 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
     return
   }
   if (!adapter.supportsPty || sub === 'install') {
+    if (!adapter.supportsPty && sub && sub !== 'install') {
+      console.error(`usage: perch ${adapter.command} install|uninstall`)
+      process.exit(1)
+    }
     if (!adapter.installHooks) {
       console.error(`${adapter.displayName} does not support user-level hook installation`)
       process.exit(1)
@@ -276,8 +280,12 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
       hookScriptPath,
       permissionTimeout,
     })
-    await ensureWatcher()
+    if (!(await ensureWatcher())) process.exit(1)
     console.log(`${res.changed ? 'installed' : 'verified'} ${adapter.displayName} hooks in ${res.configPath}`)
+    if (adapter.id === 'codex') {
+      const hint = codexHooksHint(homedir())
+      if (hint) console.error(hint)
+    }
     if (adapter.isDesktop) {
       console.log('desktop sessions report approvals and status/messages (no PTY for typed prompts)')
     }

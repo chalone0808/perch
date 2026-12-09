@@ -21,6 +21,19 @@ export function codexHooksPath(homeDir: string, env: Record<string, string | und
   return join(codexHome, 'hooks.json')
 }
 
+/// Older Codex builds only dispatch hooks when this feature flag is on. Warn instead of editing
+/// the user's config.toml.
+export function codexHooksHint(homeDir: string, env: Record<string, string | undefined> = process.env): string | null {
+  const codexHome = env.CODEX_HOME?.trim() || join(homeDir, '.codex')
+  const path = join(codexHome, 'config.toml')
+  if (!existsSync(path)) return null
+  try {
+    const text = readFileSync(path, 'utf8')
+    if (/\bcodex_hooks\s*=\s*true\b/.test(text)) return null
+  } catch { return null }
+  return `Codex hooks may be disabled: add codex_hooks = true under [features] in ${path} if sessions do not appear.`
+}
+
 function isPerchEntry(entry: any): boolean {
   if (!entry || typeof entry !== 'object') return false
   if (typeof entry.command === 'string' && entry.command.includes(MARKER)) return true
@@ -124,7 +137,6 @@ export const codexAdapter: AgentAdapter = {
         SessionEnd: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'end'), timeout: 10 }] }],
         UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'prompt'), timeout: 10 }] }],
         PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: 10 }] }],
-        PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }] }],
         PermissionRequest: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'permission'), timeout: opts.permissionTimeout }] }],
         Stop: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }] }],
       },
@@ -154,9 +166,12 @@ export const codexAdapter: AgentAdapter = {
     const existing = readJsonFile(configPath)
     if (!existing.hooks || typeof existing.hooks !== 'object') return { configPath, removed: false }
     let removed = false
-    const nextHooks: Record<string, any[]> = {}
+    const nextHooks: Record<string, unknown> = {}
     for (const [event, entries] of Object.entries(existing.hooks)) {
-      if (!Array.isArray(entries)) continue
+      if (!Array.isArray(entries)) {
+        nextHooks[event] = entries // unknown/legacy shape: preserve it untouched
+        continue
+      }
       const filtered = entries.filter((e: any) => {
         const match = isPerchEntry(e)
         if (match) removed = true

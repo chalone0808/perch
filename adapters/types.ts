@@ -11,6 +11,7 @@ export type PerchHookEvent =
   | 'result'
   | 'end'
   | 'permission'
+  | 'noop'
 
 export interface NormalizedHookPayload {
   session_id: string
@@ -99,11 +100,11 @@ export interface AgentAdapter {
    */
   readonly inlineShellAcceptance?: 'transcript' | 'typed'
   /**
-   * How a typed prompt is acknowledged. Agents that write their transcript only after the
-   * turn ends (Antigravity) cannot confirm a prompt while it is running, so they use `typed`:
-   * successful terminal input is treated as delivered. Defaults to `transcript`.
+   * How a typed prompt is acknowledged. `transcript` waits for a transcript record, `hook`
+   * waits for the agent's prompt hook (useful when the transcript lags), and `typed` trusts
+   * successful terminal input. Defaults to `transcript`.
    */
-  readonly promptAcceptance?: 'transcript' | 'typed'
+  readonly promptAcceptance?: 'transcript' | 'hook' | 'typed'
 
   /** Translate an incoming hook payload into a Perch watcher request, or `null` to ignore. */
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null

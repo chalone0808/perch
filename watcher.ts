@@ -481,6 +481,8 @@ export class Watcher {
   // while, since a busy agent only submits queued input at its next tool call.
   // ponytail: in memory, so a watcher restart can mirror one typed prompt back
   typed: { text: string; at: number }[] = []
+  // Prompts the agent's own prompt hook confirmed (for agents whose transcript lags).
+  confirmed: { session: string; text: string; at: number }[] = []
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
   // The phone's terminal-menu bridge. `perch claude` serves its visible screen on the same
@@ -507,6 +509,8 @@ export class Watcher {
   // agy writes its transcript a few seconds after Stop; poll briefly for the final reply.
   lateReadDelay = 1500
   latePollTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  // Desktop agents have no launcher socket to watch; end sessions after a day without activity.
+  desktopIdleMs = 24 * 3600_000
 
   constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
@@ -706,6 +710,7 @@ export class Watcher {
   }) {
     this.claim(session_id, keys)
     this.clearLatePoll(session_id)
+    this.confirmed = this.confirmed.filter((c) => c.session !== session_id)
     this.setActive(session_id, false) // a fresh (or resumed) session starts idle
     if (source === 'compact') {
       // `/compact` rewrites (or replaces) the transcript with a summary of the old history. Pin the
@@ -762,6 +767,11 @@ export class Watcher {
       if (!alive(r.keys)) this.end(r.id, 'launcher_gone')
       else if (current.get(r.keys) !== r.id) this.end(r.id, 'replaced')
     }
+    const cutoff = new Date(Date.now() - this.desktopIdleMs).toISOString()
+    const idle = this.db.query(
+      `select id from sessions where ended = 0 and keys is null and agent_desktop = 1 and updated < ?`,
+    ).all(cutoff) as { id: string }[]
+    for (const r of idle) this.end(r.id, 'inactive')
   }
 
   // SessionEnd hook. Only the terminal that owns the session may end it: a hook from another
@@ -778,6 +788,7 @@ export class Watcher {
     const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
     if (row && row.ended === 1) return // already ended
     this.clearLatePoll(session_id)
+    this.confirmed = this.confirmed.filter((c) => c.session !== session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
@@ -848,7 +859,13 @@ export class Watcher {
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
     this.refreshCommands(session_id, cwd)
     const i = this.typed.findIndex((t) => t.text === text && Date.now() - t.at < 30 * 60_000)
-    if (i >= 0) return void this.typed.splice(i, 1) // this one came from the phone
+    if (i >= 0) {
+      this.typed.splice(i, 1) // this one came from the phone
+      const now = Date.now()
+      this.confirmed.push({ session: session_id, text, at: now })
+      this.confirmed = this.confirmed.filter((c) => now - c.at < 60_000).slice(-50)
+      return
+    }
     // A prompt submitted at the terminal means any dialog handed back to it was resolved; queued
     // phone messages can be typed (Claude Code queues mid-turn input natively) without waiting
     // for the turn to end.
@@ -1232,7 +1249,7 @@ export class Watcher {
       })
       return
     }
-    if (!sock) return this.terminalError(session, m, action, 'This session was not started with `perch claude`.')
+    if (!sock) return this.terminalError(session, m, action, 'This session has no Perch terminal.')
     if (!this.canDrive(session)) return this.terminalError(session, m, action, 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
     if (action === 'open') {
       this.holdTerminal(session)
@@ -1245,7 +1262,7 @@ export class Watcher {
       // menu, so the watcher must not press keys or hold the session on a guess: tell the user
       // to restart the session instead.
       this.releaseTerminal(session)
-      return this.terminalError(session, m, action, 'Restart `perch claude` in this session to update terminal menus.')
+      return this.terminalError(session, m, action, 'Restart the agent through Perch to update terminal menus.')
     }
     this.emit('terminal_screen', session, { ref: m.id, action, ...snap })
   }
@@ -1255,7 +1272,7 @@ export class Watcher {
   private async terminalKeys(session: string, m: Msg) {
     if (this.staleTerminal(m)) return
     const sock = this.sessionSocket(session)
-    if (!sock) return this.terminalError(session, m, 'keys', 'This session was not started with `perch claude`.')
+    if (!sock) return this.terminalError(session, m, 'keys', 'This session has no Perch terminal.')
     if (!this.terminalActive.has(session)) return this.terminalError(session, m, 'keys', 'Open the terminal menu first.')
     if (!this.canDrive(session)) return this.terminalError(session, m, 'keys', 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
     const names = Array.isArray(m.body?.keys)
@@ -1312,11 +1329,11 @@ export class Watcher {
     const inlineShell = shellPrefixes.some((prefix) => firstText.startsWith(prefix))
     const typedShell = inlineShell && adapter?.inlineShellAcceptance === 'typed'
     const typedPrompt = adapter?.promptAcceptance === 'typed'
+    const hookPrompt = adapter?.promptAcceptance === 'hook'
     // Keystrokes reaching the terminal don't mean the agent took them (its input may not have had
-    // focus, or the Enter was swallowed). Agents record accepted prompts in their transcript, so
-    // wait for that; press Enter once more in case the text sits unsubmitted, then give up loudly.
-    // Adapters that write transcripts too late, or whose inline shell leaves no transcript record,
-    // trust successful terminal input instead.
+    // focus, or the Enter was swallowed). Wait for the agent's transcript or prompt hook; press
+    // Enter once more in case the text sits unsubmitted, then give up loudly. Inline-shell prompts
+    // with no acknowledgment, and adapters explicitly marked `typed`, trust successful typing.
     const path = this.read.get(session)?.path
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
@@ -1326,9 +1343,11 @@ export class Watcher {
         ? 'desktop session does not accept typed prompts'
         : 'session ended')
     }
-    if (!typedPrompt && !typedShell && path && !(await this.accepted(path, from, text, shellPrefixes))) {
+    const acceptSession = hookPrompt ? session : undefined
+    if (!typedPrompt && !typedShell && (path || acceptSession)
+      && !(await this.accepted(path, from, text, shellPrefixes, acceptSession))) {
       await this.type(session, ['\r'])
-      if (!(await this.accepted(path, from, text, shellPrefixes))) return fail('not taken')
+      if (!(await this.accepted(path, from, text, shellPrefixes, acceptSession))) return fail('not taken')
     }
     // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the prompt
     // up from here. The source inbox id lets the sending phone drop the echo of its own bubble.
@@ -1350,16 +1369,25 @@ export class Watcher {
 
   acceptWait = 3000 // ms to wait for Claude Code to record a typed message
 
-  /// Whether the transcript, past [from], shows Claude Code took [text]: as a prompt (idle) or a
-  /// queue entry (mid-turn, sent at the next step).
-  async accepted(path: string, from: number, text: string, shellPrefixes: readonly string[] = ['!']) {
+  /// Whether the agent took [text]: its prompt hook confirmed it, or the transcript past [from]
+  /// records it as a prompt (idle) or a queue entry (mid-turn, sent at the next step).
+  async accepted(path: string | null, from: number, text: string, shellPrefixes: readonly string[] = ['!'], hookSession?: string) {
+    if (!path && !hookSession) return true
     const needle = oneLine(text).slice(0, 80)
     const end = Date.now() + this.acceptWait
     for (;;) {
-      if (transcriptTook(path, from, needle, shellPrefixes)) return true
+      if (hookSession && this.hookTook(hookSession, needle)) return true
+      if (path && transcriptTook(path, from, needle, shellPrefixes)) return true
       if (Date.now() >= end) return false
       await Bun.sleep(150)
     }
+  }
+
+  private hookTook(session: string, needle: string): boolean {
+    const now = Date.now()
+    const clean = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
+    return this.confirmed.some((c) => c.session === session && now - c.at < 60_000 &&
+      (clean(c.text).startsWith(needle) || needle.startsWith(clean(c.text))))
   }
 
   status() {
@@ -2319,6 +2347,8 @@ if (import.meta.main) {
   setInterval(() => void w.checkForUpdate(), 6 * 3600_000)
   w.recoverPermissions()
   setInterval(() => w.expireStalePermissions(), 5_000)
+  // A launcher can exit without a SessionEnd hook; notice dead sockets and idle desktop sessions.
+  setInterval(() => w.reconcile(), 60_000)
 
   const shutdown = () => {
     try { w.directService?.stop() } catch {}

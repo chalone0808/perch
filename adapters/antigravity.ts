@@ -22,7 +22,6 @@ const READ_ONLY_TOOLS = new Set([
   'list_resources',
   'read_resource',
   'search_web',
-  'ask_question',
   'view_file',
   'list_dir',
   'list_directory',
@@ -74,12 +73,6 @@ function buildAntigravityHookEntry(opts: HookConfigOptions): Record<string, unkn
       {
         matcher: '*',
         hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: opts.permissionTimeout }],
-      },
-    ],
-    PostToolUse: [
-      {
-        matcher: '*',
-        hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }],
       },
     ],
     Stop: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }],
@@ -141,9 +134,11 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
       return { perchEvent: 'start', payload: base, defaultOutput: {} }
     case 'prompt': {
       // PreInvocation runs before every model call in a turn; only record the user's prompt once.
-      if (typeof raw.invocationNum === 'number' && raw.invocationNum > 1) return null
+      if (typeof raw.invocationNum === 'number' && raw.invocationNum > 1) {
+        return { perchEvent: 'noop', payload: base, defaultOutput: {} }
+      }
       const text = typeof raw.lastUserInput === 'string' ? raw.lastUserInput : ''
-      if (!text) return null
+      if (!text) return { perchEvent: 'noop', payload: base, defaultOutput: {} }
       return { perchEvent: 'prompt', payload: { ...base, text }, defaultOutput: {} }
     }
     case 'tool': {
@@ -202,7 +197,7 @@ export const antigravityAdapter: AgentAdapter = {
   supportsPty: false,
   inlineShellPrefixes: [],
   inlineShellAcceptance: 'transcript',
-  promptAcceptance: 'typed',
+  promptAcceptance: 'hook',
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
   buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
@@ -219,7 +214,7 @@ export const agyAdapter: AgentAdapter = {
   supportsPty: true,
   inlineShellPrefixes: ['!'],
   inlineShellAcceptance: 'typed',
-  promptAcceptance: 'typed',
+  promptAcceptance: 'hook',
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
   buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
