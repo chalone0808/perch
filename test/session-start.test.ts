@@ -131,6 +131,46 @@ describe('watcher start/end flow', () => {
     }
   })
 
+  test('codex and agy require a first message and launch with it', () => {
+    const home = temp('perch-home-')
+    const root = temp('perch-root-')
+    try {
+      writeStartConfig(home, { enabled: true, root, agents: {} })
+      const w = new Watcher(':memory:', { home })
+      let captured: { agent: string; cwd: string; ref: string; prompt: string } | null = null
+      w.spawnSession = (agent, cwd, ref, prompt = '') => {
+        captured = { agent, cwd, ref, prompt }
+        const child = new EventEmitter() as any
+        child.pid = 5555
+        return child
+      }
+      w.receive({
+        id: 'm1', type: 'start_session', session_id: null, ts: '',
+        body: { ref: 'r1', agent: 'codex', name: 'demo' },
+      } as any)
+      const refused = out(w).find((m) => m.type === 'start_session_result')
+      expect(refused?.body).toMatchObject({ ref: 'r1', ok: false })
+      expect(String(refused?.body.error)).toContain('first message')
+      expect(captured).toBeNull()
+
+      w.receive({
+        id: 'm2', type: 'start_session', session_id: null, ts: '',
+        body: { ref: 'r2', agent: 'codex', name: 'demo', prompt: 'hello codex' },
+      } as any)
+      expect(captured?.prompt).toBe('hello codex')
+      const target = join(realpath(root), 'demo')
+      w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '5555.sock'), agent: 'codex' })
+      const pending = out(w).find((m) => m.type === 'start_session_result' && m.body.ref === 'r2')
+      expect(pending?.body).toMatchObject({ ok: true, session_id: 's1' })
+      // The launcher already used the prompt; it must not be queued and typed a second time.
+      const queued = w.db.query('select count(*) n from inbox where session_id = ?').get('s1') as { n: number }
+      expect(queued.n).toBe(0)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('phone End ends a phone-owned session', async () => {
     const home = temp('perch-home-')
     try {

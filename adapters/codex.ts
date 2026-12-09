@@ -192,7 +192,10 @@ export const codexAdapter: AgentAdapter = {
     this.installHooks!(opts)
     return {
       bin: 'codex',
-      args: opts.args,
+      // Codex starts a thread, and fires SessionStart, only once it has a prompt.
+      args: opts.initialPrompt && process.env.PERCH_START_REF
+        ? [...opts.args, opts.initialPrompt]
+        : opts.args,
       env: {
         ...process.env,
         PERCH_KEYS: opts.keysSock,

@@ -223,10 +223,16 @@ export const agyAdapter: AgentAdapter = {
   uninstallHooks: uninstallAntigravityHooks,
   buildLaunchSpec(opts: LaunchSpecOptions): LaunchSpec {
     installAntigravityHooks(opts)
+    const phoneStart = Boolean(process.env.PERCH_START_REF)
     return {
       bin: 'agy',
-      // A phone-created folder is attached explicitly so its workspace customizations load.
-      args: opts.cwd && process.env.PERCH_START_REF ? ['--add-dir', opts.cwd, ...opts.args] : opts.args,
+      args: [
+        // A phone-created folder is attached explicitly so its workspace customizations load.
+        ...(opts.cwd && phoneStart ? ['--add-dir', opts.cwd] : []),
+        // agy only starts a conversation, and therefore fires SessionStart, with an initial prompt.
+        ...(opts.initialPrompt && phoneStart ? ['-i', opts.initialPrompt] : []),
+        ...opts.args,
+      ],
       env: {
         ...process.env,
         PERCH_KEYS: opts.keysSock,

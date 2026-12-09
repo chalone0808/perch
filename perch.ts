@@ -364,6 +364,7 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
       hookScriptPath,
       permissionTimeout,
       cwd: process.cwd(),
+      ...(process.env.PERCH_START_PROMPT ? { initialPrompt: process.env.PERCH_START_PROMPT } : {}),
     })
   } catch (e) {
     console.error(`${adapter.displayName} hooks not installed: ${e instanceof Error ? e.message : String(e)}`)

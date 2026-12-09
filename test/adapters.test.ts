@@ -507,3 +507,33 @@ describe('end-to-end hook.ts against Watcher', () => {
     }
   })
 })
+
+describe('phone-started launch args', () => {
+  test('codex and agy receive the initial prompt only for a phone start', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-adapter-'))
+    const base = {
+      homeDir: home,
+      perchHome: join(home, '.perch'),
+      bunPath: '/opt/bun',
+      hookScriptPath: '/opt/hook.ts',
+      permissionTimeout: 600,
+      keysSock: join(home, 'keys.sock'),
+      args: ['--model', 'x'],
+      cwd: '/work',
+    }
+    try {
+      delete process.env.PERCH_START_REF
+      expect(codexAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
+      expect(agyAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
+
+      process.env.PERCH_START_REF = 'ref-1'
+      expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
+        .toEqual(['--model', 'x', 'hello'])
+      expect(agyAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
+        .toEqual(['--add-dir', '/work', '-i', 'hello', '--model', 'x'])
+    } finally {
+      delete process.env.PERCH_START_REF
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})

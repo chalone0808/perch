@@ -424,6 +424,8 @@ type PendingStart = {
   deadline: number
   warnings: string[]
   prompt?: string
+  /// The launcher passed the prompt to the agent, so SessionStart implies it was already sent.
+  launchedWithPrompt?: boolean
   timer: ReturnType<typeof setTimeout>
 }
 
@@ -522,7 +524,7 @@ export class Watcher {
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
   /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
   /// keys socket, and screen bridge; it survives a watcher restart.
-  spawnSession = (agent: StartAgent, cwd: string, ref: string): ChildProcess => {
+  spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): ChildProcess => {
     const dir = join(this.home, 'logs')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const logPath = join(dir, `start-${ref.replace(/[^A-Za-z0-9_-]/g, '_')}.log`)
@@ -532,7 +534,11 @@ export class Watcher {
       cwd,
       detached: true,
       stdio: ['ignore', log, log],
-      env: { ...process.env, PERCH_START_REF: ref },
+      env: {
+        ...process.env,
+        PERCH_START_REF: ref,
+        ...(prompt ? { PERCH_START_PROMPT: prompt } : {}),
+      },
     })
     child.unref()
     try { closeSync(log) } catch {}
@@ -1169,7 +1175,7 @@ export class Watcher {
     this.emitStartResult(pending.ref, true, session_id, {
       session_id, cwd, agent: pending.agent, warnings: pending.warnings,
     })
-    if (pending.prompt) {
+    if (pending.prompt && !pending.launchedWithPrompt) {
       const id = `${pending.ref}:prompt`
       this.db.run(
         'insert or ignore into inbox values (?, ?, ?, ?, ?)',
@@ -1195,6 +1201,12 @@ export class Watcher {
     const fail = (error: string) => this.emitStartResult(ref, false, null, { error })
     const agent = typeof body.agent === 'string' ? body.agent : ''
     if (!(START_AGENTS as readonly string[]).includes(agent)) return fail('This agent cannot be started from the phone.')
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+    // Codex and agy only fire SessionStart once a thread has a first prompt; without one the
+    // start could never be correlated to a session.
+    if (agent !== 'claude' && !prompt) {
+      return fail(`Add a first message to start ${agent} from the phone.`)
+    }
     if (this.pendingStarts.size >= this.maxPendingStarts) return fail('Another session is already starting on this computer.')
     const now = Date.now()
     this.startTimes = this.startTimes.filter((t) => now - t < 60_000)
@@ -1229,19 +1241,19 @@ export class Watcher {
 
     let child: ChildProcess
     try {
-      child = this.spawnSession(agent as StartAgent, cwd, ref)
+      child = this.spawnSession(agent as StartAgent, cwd, ref, prompt)
     } catch (e) {
       return fail(`Could not start ${agent}: ${e instanceof Error ? e.message : String(e)}`)
     }
     const pid = child.pid
     if (!pid) return fail(`Could not start ${agent}.`)
     const keysSock = join(this.home, 'keys', `${pid}.sock`)
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
     const timer = setTimeout(() => this.failPendingStart(ref, 'Timed out waiting for the agent to start.'), this.startTimeoutMs)
     timer.unref?.()
     this.pendingStarts.set(ref, {
       ref, agent: agent as StartAgent, cwd, keysSock, pid, deadline: now + this.startTimeoutMs,
-      warnings, timer, ...(prompt ? { prompt } : {}),
+      warnings, timer,
+      ...(prompt ? { prompt, launchedWithPrompt: agent !== 'claude' } : {}),
     })
     this.startTimes.push(now)
     child.once('exit', (code) => {

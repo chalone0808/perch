@@ -78,6 +78,8 @@ export interface LaunchSpecOptions extends InstallHooksOptions {
   keysSock: string
   /// Folder the launcher was started in (a phone-started session's target).
   cwd?: string
+  /// First phone message, for agents whose SessionStart only fires once a thread has a prompt.
+  initialPrompt?: string
 }
 
 export interface LaunchSpec {
