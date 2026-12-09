@@ -32,6 +32,7 @@ describe('adapter registry', () => {
     expect(agyAdapter.inlineShellPrefixes).toEqual(['!'])
     expect(antigravityAdapter.inlineShellPrefixes).toEqual([])
     expect(claudeAdapter.inlineShellAcceptance).toBe('transcript')
+    expect(codexAdapter.inlineShellAcceptance).toBe('typed')
     expect(agyAdapter.promptAcceptance).toBe('typed')
     expect(antigravityAdapter.promptAcceptance).toBe('typed')
     expect(claudeAdapter.promptAcceptance).toBeUndefined()
