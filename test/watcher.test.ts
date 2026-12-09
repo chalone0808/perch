@@ -9,6 +9,11 @@ import { VERSION, PROTOCOL } from '../version'
 const msg = (type: string, body: any, session_id = 's1', id = crypto.randomUUID()): Msg => ({ id, type, session_id, body, ts: '' })
 const out = (w: Watcher) => (w.db.query('select json from outbox order by seq').all() as { json: string }[]).map((r) => JSON.parse(r.json))
 const settle = () => Bun.sleep(10)
+const waitFor = async (cond: () => boolean, ms = 2000) => {
+  const end = Date.now() + ms
+  while (!cond() && Date.now() < end) await Bun.sleep(10)
+  return cond()
+}
 // keep the developer's own ~/.claude out of the fixtures
 const HOME = mkdtempSync(join(tmpdir(), 'perch-home-'))
 
@@ -236,7 +241,7 @@ test('agy replies are read from the transcript written after Stop', async () => 
   appendFileSync(transcript, JSON.stringify({
     source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Done with the task.',
   }) + '\n')
-  await Bun.sleep(250)
+  expect(await waitFor(() => out(w).some((m) => m.type === 'agent_reply'))).toBe(true)
   const reply = out(w).find((m) => m.type === 'agent_reply')
   expect(reply?.body.text).toBe('Done with the task.')
   expect(reply?.body.partial).toBe(false)
@@ -268,12 +273,10 @@ test('agy prompts are delivered when the prompt hook confirms them', async () =>
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
   w.receive(msg('presence', { away: true }, null as any))
   w.receive(msg('prompt', { text: 'hello agy' }))
-  await Bun.sleep(50)
+  expect(await waitFor(() => w.typed.some((t) => t.text === 'hello agy'))).toBe(true)
   w.userPrompt({ session_id: 's1', cwd: '/x', text: '<USER_REQUEST>hello agy</USER_REQUEST>', keys: '/tmp/k.sock' })
-  await Bun.sleep(400)
-  const types = out(w).map((m) => m.type)
-  expect(types).toContain('delivered')
-  expect(types).not.toContain('delivery_failed')
+  expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+  expect(out(w).map((m) => m.type)).not.toContain('delivery_failed')
 })
 
 test('agy prompts fail visibly when neither the transcript nor hook confirms them', async () => {
@@ -287,10 +290,8 @@ test('agy prompts fail visibly when neither the transcript nor hook confirms the
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', transcript, agent: 'agy' })
   w.receive(msg('presence', { away: true }, null as any))
   w.receive(msg('prompt', { text: 'hello agy' }))
-  await Bun.sleep(800)
-  const types = out(w).map((m) => m.type)
-  expect(types).toContain('delivery_failed')
-  expect(types).not.toContain('delivered')
+  expect(await waitFor(() => out(w).some((m) => m.type === 'delivery_failed'))).toBe(true)
+  expect(out(w).map((m) => m.type)).not.toContain('delivered')
 })
 
 test('desktop sessions appear in snapshots and honor an explicit end', async () => {
