@@ -526,8 +526,9 @@ export class Watcher {
   // agy writes its transcript a few seconds after Stop; poll briefly for the final reply.
   lateReadDelay = 1500
   latePollTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  // Desktop agents have no launcher socket to watch; end sessions after a day without activity.
-  desktopIdleMs = 24 * 3600_000
+  // Desktop agents have no launcher socket to watch. This is only a long cleanup backstop; the
+  // phone soft-hides inactive chats, and a killed desktop app is detected by its process anchor.
+  desktopCleanupMs = 90 * 24 * 3600_000
 
   constructor(path: string, opts: { home?: string; hasRelayConfig?: boolean } = {}) {
     this.db = new Database(path)
@@ -795,11 +796,11 @@ export class Watcher {
       if (!alive(r.keys)) this.end(r.id, 'launcher_gone')
       else if (current.get(r.keys) !== r.id) this.end(r.id, 'replaced')
     }
-    const cutoff = new Date(Date.now() - this.desktopIdleMs).toISOString()
+    const cutoff = new Date(Date.now() - this.desktopCleanupMs).toISOString()
     const idle = this.db.query(
       `select id from sessions where ended = 0 and keys is null and agent_desktop = 1 and updated < ?`,
     ).all(cutoff) as { id: string }[]
-    for (const r of idle) this.end(r.id, 'inactive')
+    for (const r of idle) this.end(r.id, 'stale_cleanup')
   }
 
   // SessionEnd hook. Only the terminal that owns the session may end it: a hook from another

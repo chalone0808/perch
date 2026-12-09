@@ -221,12 +221,13 @@ test('Codex inline-shell commands are delivered on successful typing', async () 
   expect(w.typed).toHaveLength(0)
 })
 
-test('reconcile ends a desktop session after a day without activity', () => {
+test('reconcile only uses a long backstop for desktop sessions', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true })
-  w.db.run(`update sessions set updated = ? where id = 'desk'`, [new Date(Date.now() - w.desktopIdleMs - 60_000).toISOString()])
+  w.db.run(`update sessions set updated = ? where id = 'desk'`, [new Date(Date.now() - w.desktopCleanupMs - 60_000).toISOString()])
   w.reconcile()
   expect(out(w).map((m) => m.type)).toContain('session_end')
+  expect(out(w).find((m) => m.type === 'session_end')?.body.reason).toBe('stale_cleanup')
 })
 
 test('agy replies are read from the transcript written after Stop', async () => {
