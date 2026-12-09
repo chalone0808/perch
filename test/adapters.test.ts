@@ -541,4 +541,17 @@ describe('phone-started launch args', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  test('agy reports a resumed conversation id', () => {
+    expect(agyAdapter.resumeSessionId?.([])).toBeNull()
+    expect(agyAdapter.resumeSessionId?.(['--model', 'x'])).toBeNull()
+    expect(agyAdapter.resumeSessionId?.(['--conversation=4e7797a5-087a-4b7c-9b8e-b38be6784b6b']))
+      .toBe('4e7797a5-087a-4b7c-9b8e-b38be6784b6b')
+    expect(agyAdapter.resumeSessionId?.(['--conversation', 'abc123'])).toBe('abc123')
+    // Never treat a missing value or an arbitrary path/flag as a session id.
+    expect(agyAdapter.resumeSessionId?.(['--conversation='])).toBeNull()
+    expect(agyAdapter.resumeSessionId?.(['--conversation=../x'])).toBeNull()
+    expect(agyAdapter.resumeSessionId?.(['--conversation', '--model'])).toBeNull()
+    expect(agyAdapter.resumeSessionId?.(['--conversation=abc def'])).toBeNull()
+  })
 })

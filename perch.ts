@@ -397,6 +397,19 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     },
   })
   chmodSync(keysSock, 0o600) // only this user can type into the session
+  // A resumed conversation may never fire SessionStart (agy), so announce it with this adapter's
+  // agent kind; otherwise the phone keeps a stale card for the same conversation (often Claude).
+  const resumeId = adapter.resumeSessionId?.(cmdArgs)
+  if (resumeId) {
+    await ensureWatcher()
+    await callOrNull('/hook/start', {
+      session_id: resumeId,
+      cwd: process.cwd(),
+      keys: keysSock,
+      agent: adapter.id,
+      agent_desktop: adapter.isDesktop,
+    })
+  }
   if (!process.env.PERCH_START_REF && stdin) {
     if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
     stdin.on('data', (d) => term.write(d))

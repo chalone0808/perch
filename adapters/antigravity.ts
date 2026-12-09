@@ -218,6 +218,16 @@ export const agyAdapter: AgentAdapter = {
   promptAcceptance: 'hook',
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
+  resumeSessionId(args: string[]): string | null {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]
+      const value = arg.startsWith('--conversation=')
+        ? arg.slice('--conversation='.length)
+        : arg === '--conversation' ? args[i + 1] : undefined
+      if (value && !value.startsWith('-') && /^[A-Za-z0-9._-]{1,128}$/.test(value)) return value
+    }
+    return null
+  },
   buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
   installHooks: installAntigravityHooks,
   uninstallHooks: uninstallAntigravityHooks,

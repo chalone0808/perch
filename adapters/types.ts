@@ -137,4 +137,10 @@ export interface AgentAdapter {
 
   /** Build the binary, arguments, and environment for PTY launch (CLI adapters only). */
   buildLaunchSpec?(opts: LaunchSpecOptions): LaunchSpec
+
+  /**
+   * A conversation this launch resumes. Some agents (agy) never fire SessionStart for a resumed
+   * conversation, so the launcher announces it with the adapter's agent kind instead.
+   */
+  resumeSessionId?(args: string[]): string | null
 }
