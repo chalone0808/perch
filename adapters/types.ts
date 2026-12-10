@@ -126,6 +126,13 @@ export interface AgentAdapter {
     ctx: HookInvocationContext,
   ): Record<string, unknown> | null
 
+  /**
+   * Output that hands the decision back to the agent's own permission mode (for example
+   * Antigravity's `{"decision":"allow"}`, which defers rather than approves). Used when the
+   * launch policy is `agent` because the user passed the agent's own skip/auto flag.
+   */
+  deferPermissionOutput?(ctx: HookInvocationContext): Record<string, unknown> | null
+
   /** Build the hook configuration object for this agent. */
   buildHookConfig(opts: HookConfigOptions): Record<string, unknown>
 

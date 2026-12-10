@@ -521,9 +521,10 @@ export class Watcher {
   typed: { text: string; at: number }[] = []
   // Prompts the agent's own prompt hook confirmed (for agents whose transcript lags).
   confirmed: { session: string; text: string; at: number }[] = []
-  // Prompts already reported for a phone-typed message. Agents whose prompt hook fires again after
-  // a tool step (agy) re-send the same lastUserInput; only the first may become a bubble.
-  echoed: { session: string; text: string; at: number }[] = []
+  // The user prompt that started each session's current turn. Agents whose prompt hook fires again
+  // after a tool step (agy) re-send the same lastUserInput; only the first may become a bubble.
+  // Cleared on stop/session end, so a repeated prompt in a later turn reports normally.
+  turnPrompt = new Map<string, { text: string; at: number }>()
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
   /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
@@ -797,6 +798,7 @@ export class Watcher {
     this.claim(session_id, keys)
     this.clearLatePoll(session_id)
     this.confirmed = this.confirmed.filter((c) => c.session !== session_id)
+    this.turnPrompt.delete(session_id)
     this.setActive(session_id, false) // a fresh (or resumed) session starts idle
     if (source === 'compact') {
       // `/compact` rewrites (or replaces) the transcript with a summary of the old history. Pin the
@@ -908,6 +910,7 @@ export class Watcher {
     if (row && row.ended === 1) return // already ended
     this.clearLatePoll(session_id)
     this.confirmed = this.confirmed.filter((c) => c.session !== session_id)
+    this.turnPrompt.delete(session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
@@ -979,20 +982,20 @@ export class Watcher {
     this.refreshCommands(session_id, cwd)
     const cleanPrompt = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
     const now = Date.now()
-    this.echoed = this.echoed.filter((e) => now - e.at < 30 * 60_000).slice(-100)
     const i = this.typed.findIndex((t) => now - t.at < 30 * 60_000 &&
       (t.text === text || cleanPrompt(t.text) === cleanPrompt(text)))
     if (i >= 0) {
       this.typed.splice(i, 1) // this one came from the phone
-      this.echoed.push({ session: session_id, text, at: now })
+      this.turnPrompt.set(session_id, { text, at: now })
       this.confirmed.push({ session: session_id, text, at: now })
       this.confirmed = this.confirmed.filter((c) => now - c.at < 60_000).slice(-50)
       return
     }
-    // The same prompt hook fires again for later model calls in the turn (after a tool result);
-    // it is the same phone message, not a second user bubble.
-    if (this.echoed.some((e) => e.session === session_id &&
-      (e.text === text || cleanPrompt(e.text) === cleanPrompt(text)))) return
+    // One user prompt per turn: later prompt hooks in the same turn are the agent invoking the
+    // model again after a tool result, not a second message.
+    const turn = this.turnPrompt.get(session_id)
+    if (turn && (turn.text === text || cleanPrompt(turn.text) === cleanPrompt(text))) return
+    this.turnPrompt.set(session_id, { text, at: now })
     // A prompt submitted at the terminal means any dialog handed back to it was resolved; queued
     // phone messages can be typed (Claude Code queues mid-turn input natively) without waiting
     // for the turn to end.
@@ -1046,6 +1049,7 @@ export class Watcher {
     }
     this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
     this.refreshCommands(session_id, cwd)
+    this.turnPrompt.delete(session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open
     this.modal.delete(session_id)

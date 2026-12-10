@@ -17,11 +17,23 @@ function parseArgs(argv: string[]): { adapterName?: string; event?: string } {
 const { adapterName, event } = parseArgs(process.argv.slice(2))
 if (!event) process.exit(0)
 const adapter = resolveHookAdapter(adapterName, process.env)
+// A launch can hand approval ownership back to the agent (its own skip/auto flags). The hook then
+// only records activity and lets the agent's permission mode decide.
+const agentOwnsApprovals = process.env.PERCH_APPROVAL_POLICY === 'agent'
+const deferOutput = (ctx: { event: string; raw: Record<string, unknown>; env: Record<string, string | undefined> }) =>
+  adapter.deferPermissionOutput?.(ctx) ?? null
 // Antigravity's PreToolUse hook is the approval gate; a missing decision fails open there.
 // If anything prevents us from producing one, ask locally instead.
 const antigravityTool = event === 'tool' && (adapter.id === 'antigravity' || adapter.id === 'agy')
 const failClosed = () => {
   if (!antigravityTool) return
+  // The agent owns approvals for this launch: defer rather than inject a prompt the user's flag
+  // explicitly removed.
+  if (agentOwnsApprovals) {
+    const out = deferOutput({ event, raw: {}, env: process.env })
+    if (out) console.log(JSON.stringify(out))
+    return
+  }
   // `ask` is a gate, not a bypass: Antigravity prompts locally. Emit a literal if formatting fails
   // too, rather than leaving the tool with no decision.
   try {
@@ -156,14 +168,15 @@ try {
       await call('/hook/tool', {
         session_id, cwd, tool_name: payload.tool_name, tool_input: payload.tool_input, keys, transcript,
       })
-      if (alsoCheckPermission) {
+      if (alsoCheckPermission && !agentOwnsApprovals) {
         const decision = await requestPermission({
           session_id, tool_name: payload.tool_name, tool_input: payload.tool_input, keys,
         })
         const out = adapter.formatPermissionOutput(decision, ctx)
         if (out) console.log(JSON.stringify(out))
-      } else if (defaultOutput) {
-        console.log(JSON.stringify(defaultOutput))
+      } else {
+        const out = agentOwnsApprovals ? (deferOutput(ctx) ?? defaultOutput) : defaultOutput
+        if (out) console.log(JSON.stringify(out))
       }
       break
     }

@@ -348,15 +348,9 @@ describe('antigravity & agy adapters', () => {
     // The same payload under `perch agy` still gates.
     expect(agyAdapter.normalizeHook({ event: 'tool', raw, env: { PERCH_KEYS: '/tmp/agy.sock' } })?.perchEvent)
       .toBe('tool')
-    // ...unless the user asked agy itself to skip its permission prompts.
-    const skip = agyAdapter.normalizeHook({
-      event: 'tool',
-      raw,
-      env: { PERCH_KEYS: '/tmp/agy.sock', PERCH_AGY_SKIP_PERMISSIONS: '1' },
-    })
-    expect(skip?.perchEvent).toBe('tool')
-    expect(skip?.alsoCheckPermission).toBe(false)
-    expect(skip?.defaultOutput).toEqual({ decision: 'allow' })
+    // When a launch hands approvals back to the agent, the hook defers instead of gating.
+    expect(antigravityAdapter.deferPermissionOutput?.({ event: 'tool', raw: {}, env: {} }))
+      .toEqual({ decision: 'allow' })
   })
 })
 
@@ -561,9 +555,10 @@ describe('phone-started launch args', () => {
       delete process.env.PERCH_START_REF
       expect(codexAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
       expect(agyAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
-      // The skip-permissions flag is carried into the hook environment; a normal launch is not.
-      expect(agyAdapter.buildLaunchSpec!({ ...base, args: ['--dangerously-skip-permissions'] }).env.PERCH_AGY_SKIP_PERMISSIONS).toBe('1')
-      expect(agyAdapter.buildLaunchSpec!({ ...base }).env.PERCH_AGY_SKIP_PERMISSIONS).toBeUndefined()
+      // The agent's skip-permissions flag becomes the generic approval policy; a normal launch
+      // keeps Perch gating.
+      expect(agyAdapter.buildLaunchSpec!({ ...base, args: ['--dangerously-skip-permissions'] }).env.PERCH_APPROVAL_POLICY).toBe('agent')
+      expect(agyAdapter.buildLaunchSpec!({ ...base }).env.PERCH_APPROVAL_POLICY).toBeUndefined()
 
       process.env.PERCH_START_REF = 'ref-1'
       expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)

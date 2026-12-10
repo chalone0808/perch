@@ -354,11 +354,17 @@ test('laptop prompts are reported; the echo of a phone-typed prompt is not', asy
   const repeated = out(w).filter((m) => m.type === 'user_prompt')
   expect(repeated).toHaveLength(2)
   expect(repeated.at(-1)?.body.phone_msg_id).toBe(again.id)
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' }) // the agent takes it
 
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'typed at the laptop' })
   const laptop = out(w).filter((m) => m.type === 'user_prompt').at(-1)
   expect(laptop.body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
   expect(laptop.to).toBeUndefined() // a laptop-typed prompt still goes to every phone
+
+  // A new turn starts fresh: the same text typed later is a real prompt again.
+  await w.stop({ session_id: 's1', cwd: '/x', text: 'done', keys: '/tmp/k.sock' })
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' })
+  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1)?.body.text).toBe('from phone')
 })
 
 test('a phone prompt Claude Code takes is echoed up with its source id', async () => {

@@ -158,10 +158,7 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
           ? raw.tool_name
           : 'tool'
       const tool_input = raw.toolCall?.args ?? raw.tool_input ?? {}
-      // The user launched agy with its own skip-permissions flag: defer to agy's policy instead of
-      // interposing a Perch approval that the flag was meant to remove.
-      const skipPermissions = env.PERCH_AGY_SKIP_PERMISSIONS === '1'
-      const gate = !skipPermissions && (env.PERCH_AGY_GATE_ALL === '1' || !READ_ONLY_TOOLS.has(tool_name))
+      const gate = env.PERCH_AGY_GATE_ALL === '1' || !READ_ONLY_TOOLS.has(tool_name)
       return {
         perchEvent: 'tool',
         payload: { ...base, tool_name, tool_input },
@@ -213,6 +210,8 @@ export const antigravityAdapter: AgentAdapter = {
   promptAcceptance: 'hook',
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
+  // `allow` defers to Antigravity's own policy; it does not approve the tool.
+  deferPermissionOutput: () => ({ decision: 'allow' }),
   buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
   installHooks: installAntigravityHooks,
   uninstallHooks: uninstallAntigravityHooks,
@@ -230,6 +229,8 @@ export const agyAdapter: AgentAdapter = {
   promptAcceptance: 'hook',
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
+  // `allow` defers to Antigravity's own policy; it does not approve the tool.
+  deferPermissionOutput: () => ({ decision: 'allow' }),
   resumeSessionId(args: string[]): string | null {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]
@@ -266,7 +267,7 @@ export const agyAdapter: AgentAdapter = {
         PERCH_KEYS: opts.keysSock,
         PERCH_AGENT: 'agy',
         PERCH_AGENT_DESKTOP: '0',
-        ...(skipPermissions ? { PERCH_AGY_SKIP_PERMISSIONS: '1' } : {}),
+        ...(skipPermissions ? { PERCH_APPROVAL_POLICY: 'agent' } : {}),
       },
     }
   },
