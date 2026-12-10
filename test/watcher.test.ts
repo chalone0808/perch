@@ -907,6 +907,15 @@ test('tool activity: a compact, one-line summary and a detail, never the whole i
   expect(toolSummary('write_file', { TargetFile: '/w/app/a.ts', CodeContent: 'secret' }).detail).toBe('/w/app/a.ts')
 })
 
+test('only the newest activity stays queued for delivery', () => {
+  const { w } = typing()
+  w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Read', tool_input: { file_path: '/x/a.ts' } })
+  w.activity({ session_id: 's2', cwd: '/x', tool_name: 'Bash', tool_input: {} })
+  w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Edit', tool_input: { file_path: '/x/b.ts' } })
+  const activities = out(w).filter((m) => m.type === 'activity')
+  expect(activities.map((m) => m.body.tool)).toEqual(['Bash', 'Edit'])
+})
+
 const turns = (w: Watcher) => out(w).filter((m) => m.type === 'turn').map((m) => m.body.working)
 
 test('turn tracks the real active set and waits for the relay capability', async () => {

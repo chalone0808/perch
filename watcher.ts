@@ -1009,6 +1009,12 @@ export class Watcher {
     } else if (this.modal.delete(session_id)) {
       void this.flush(session_id)
     }
+    // Only the newest activity matters. Drop older rows still in the outbox so an offline relay
+    // or direct phone never receives a stale one-line backlog.
+    this.db.run(
+      `delete from outbox where json_extract(json, '$.type') = 'activity' and json_extract(json, '$.session_id') = ?`,
+      [session_id],
+    )
     this.emit('activity', session_id, { cwd, ...toolSummary(tool_name, tool_input) })
   }
 
