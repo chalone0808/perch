@@ -111,6 +111,9 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
   if (!session_id) return null
 
   const { agent, agent_desktop } = detectAntigravityFlavor(raw, env)
+  // Global agy hooks outlive a `perch agy` run. A CLI agy that Perch did not launch carries no
+  // keys socket; leave it entirely to agy's own permission mode instead of gating its tools.
+  if (agent === 'agy' && !env.PERCH_KEYS) return null
   const cwd = typeof raw.cwd === 'string'
     ? raw.cwd
     : Array.isArray(raw.workspacePaths) && typeof raw.workspacePaths[0] === 'string'

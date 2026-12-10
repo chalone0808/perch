@@ -322,6 +322,22 @@ describe('antigravity & agy adapters', () => {
     expect(antigravityAdapter.formatPermissionOutput(null, { event: 'tool', raw: {}, env: {} }))
       .toEqual({ decision: 'ask' })
   })
+
+  test('leftover agy hooks stay inert outside a Perch launch', () => {
+    const raw = {
+      conversationId: 'conv-leftover',
+      cwd: '/work/app',
+      transcriptPath: '/Users/me/.gemini/antigravity-cli/transcript.jsonl',
+      toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf build' } },
+    }
+    // No keys socket: a plain `agy` run keeps its own permission mode (including
+    // --dangerously-skip-permissions) instead of being gated by the global hooks.
+    expect(agyAdapter.normalizeHook({ event: 'tool', raw, env: {} })).toBeNull()
+    expect(agyAdapter.normalizeHook({ event: 'start', raw, env: {} })).toBeNull()
+    // The same payload under `perch agy` still gates.
+    expect(agyAdapter.normalizeHook({ event: 'tool', raw, env: { PERCH_KEYS: '/tmp/agy.sock' } })?.perchEvent)
+      .toBe('tool')
+  })
 })
 
 describe('antigravity fail-closed hook', () => {
