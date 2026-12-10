@@ -278,6 +278,14 @@ describe('antigravity & agy adapters', () => {
     expect(secondInv?.perchEvent).toBe('noop')
     expect(secondInv?.defaultOutput).toEqual({})
 
+    // Protojson can encode invocationNum as a string.
+    const secondInvString = antigravityAdapter.normalizeHook({
+      event: 'prompt',
+      raw: { conversationId: 'conv-1', cwd: '/work', lastUserInput: 'fix tests', invocationNum: '2' },
+      env: {},
+    })
+    expect(secondInvString?.perchEvent).toBe('noop')
+
     // PreToolUse: mutating tool gates permission, read-only tool does not
     const runCmd = agyAdapter.normalizeHook({
       event: 'tool',

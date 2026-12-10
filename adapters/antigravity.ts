@@ -142,7 +142,9 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
       return { perchEvent: 'start', payload: base, defaultOutput: {} }
     case 'prompt': {
       // PreInvocation runs before every model call in a turn; only record the user's prompt once.
-      if (typeof raw.invocationNum === 'number' && raw.invocationNum > 1) {
+      // Protojson may encode the number as a string, so coerce before comparing.
+      const invocationNum = Number(raw.invocationNum)
+      if (Number.isFinite(invocationNum) && invocationNum > 1) {
         return { perchEvent: 'noop', payload: base, defaultOutput: {} }
       }
       const text = typeof raw.lastUserInput === 'string' ? raw.lastUserInput : ''

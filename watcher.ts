@@ -521,6 +521,9 @@ export class Watcher {
   typed: { text: string; at: number }[] = []
   // Prompts the agent's own prompt hook confirmed (for agents whose transcript lags).
   confirmed: { session: string; text: string; at: number }[] = []
+  // Prompts already reported for a phone-typed message. Agents whose prompt hook fires again after
+  // a tool step (agy) re-send the same lastUserInput; only the first may become a bubble.
+  echoed: { session: string; text: string; at: number }[] = []
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
   /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
@@ -975,15 +978,21 @@ export class Watcher {
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
     this.refreshCommands(session_id, cwd)
     const cleanPrompt = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
-    const i = this.typed.findIndex((t) => Date.now() - t.at < 30 * 60_000 &&
+    const now = Date.now()
+    this.echoed = this.echoed.filter((e) => now - e.at < 30 * 60_000).slice(-100)
+    const i = this.typed.findIndex((t) => now - t.at < 30 * 60_000 &&
       (t.text === text || cleanPrompt(t.text) === cleanPrompt(text)))
     if (i >= 0) {
       this.typed.splice(i, 1) // this one came from the phone
-      const now = Date.now()
+      this.echoed.push({ session: session_id, text, at: now })
       this.confirmed.push({ session: session_id, text, at: now })
       this.confirmed = this.confirmed.filter((c) => now - c.at < 60_000).slice(-50)
       return
     }
+    // The same prompt hook fires again for later model calls in the turn (after a tool result);
+    // it is the same phone message, not a second user bubble.
+    if (this.echoed.some((e) => e.session === session_id &&
+      (e.text === text || cleanPrompt(e.text) === cleanPrompt(text)))) return
     // A prompt submitted at the terminal means any dialog handed back to it was resolved; queued
     // phone messages can be typed (Claude Code queues mid-turn input natively) without waiting
     // for the turn to end.

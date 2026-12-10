@@ -343,6 +343,18 @@ test('laptop prompts are reported; the echo of a phone-typed prompt is not', asy
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' }) // UserPromptSubmit echo
   expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual(prompts)
 
+  // agy's PreInvocation fires again after a tool step with the same lastUserInput.
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from phone' })
+  expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual(prompts)
+
+  // A genuinely repeated phone message still reports its own echo.
+  const again = msg('prompt', { text: 'from phone' })
+  w.receive(again)
+  await settle()
+  const repeated = out(w).filter((m) => m.type === 'user_prompt')
+  expect(repeated).toHaveLength(2)
+  expect(repeated.at(-1)?.body.phone_msg_id).toBe(again.id)
+
   w.userPrompt({ session_id: 's1', cwd: '/x', text: 'typed at the laptop' })
   const laptop = out(w).filter((m) => m.type === 'user_prompt').at(-1)
   expect(laptop.body).toEqual({ cwd: '/x', text: 'typed at the laptop' })
