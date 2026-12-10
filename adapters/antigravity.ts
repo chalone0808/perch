@@ -152,7 +152,10 @@ function normalizeAntigravityHook(ctx: HookInvocationContext): NormalizedHookRes
           ? raw.tool_name
           : 'tool'
       const tool_input = raw.toolCall?.args ?? raw.tool_input ?? {}
-      const gate = env.PERCH_AGY_GATE_ALL === '1' || !READ_ONLY_TOOLS.has(tool_name)
+      // The user launched agy with its own skip-permissions flag: defer to agy's policy instead of
+      // interposing a Perch approval that the flag was meant to remove.
+      const skipPermissions = env.PERCH_AGY_SKIP_PERMISSIONS === '1'
+      const gate = !skipPermissions && (env.PERCH_AGY_GATE_ALL === '1' || !READ_ONLY_TOOLS.has(tool_name))
       return {
         perchEvent: 'tool',
         payload: { ...base, tool_name, tool_input },
@@ -237,6 +240,11 @@ export const agyAdapter: AgentAdapter = {
   buildLaunchSpec(opts: LaunchSpecOptions): LaunchSpec {
     installAntigravityHooks(opts)
     const phoneStart = Boolean(process.env.PERCH_START_REF)
+    // Carried into the hook environment so the tool gate stays out of the way when the user
+    // explicitly asked agy to skip its own permission prompts.
+    const skipPermissions = opts.args.some(
+      (arg) => arg === '--dangerously-skip-permissions' || arg === '--dangerously-skip-permissions=true',
+    )
     return {
       bin: 'agy',
       args: [
@@ -252,6 +260,7 @@ export const agyAdapter: AgentAdapter = {
         PERCH_KEYS: opts.keysSock,
         PERCH_AGENT: 'agy',
         PERCH_AGENT_DESKTOP: '0',
+        ...(skipPermissions ? { PERCH_AGY_SKIP_PERMISSIONS: '1' } : {}),
       },
     }
   },
