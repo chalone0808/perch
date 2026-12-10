@@ -331,9 +331,12 @@ describe('antigravity & agy adapters', () => {
       toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf build' } },
     }
     // No keys socket: a plain `agy` run keeps its own permission mode (including
-    // --dangerously-skip-permissions) instead of being gated by the global hooks.
-    expect(agyAdapter.normalizeHook({ event: 'tool', raw, env: {} })).toBeNull()
-    expect(agyAdapter.normalizeHook({ event: 'start', raw, env: {} })).toBeNull()
+    // --dangerously-skip-permissions) instead of being gated by the global hooks. It must be a
+    // noop with no output, not null (null makes hook.ts emit its fail-closed `ask`).
+    const leftover = agyAdapter.normalizeHook({ event: 'tool', raw, env: {} })
+    expect(leftover?.perchEvent).toBe('noop')
+    expect(leftover?.defaultOutput).toBeUndefined()
+    expect(agyAdapter.normalizeHook({ event: 'start', raw, env: {} })?.perchEvent).toBe('noop')
     // The same payload under `perch agy` still gates.
     expect(agyAdapter.normalizeHook({ event: 'tool', raw, env: { PERCH_KEYS: '/tmp/agy.sock' } })?.perchEvent)
       .toBe('tool')
