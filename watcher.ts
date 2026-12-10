@@ -974,8 +974,25 @@ export class Watcher {
     void this.flush(session_id)
   }
 
+  /// A hook proves the session is alive. Conversations resumed inside an agent's own UI never fire
+  /// SessionStart (agy's -c / picker), so revive an ended row on its first prompt or tool hook.
+  ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop }: {
+    session_id: string; cwd?: string; keys?: string | null; transcript?: string | null
+    agent?: string; agent_desktop?: boolean
+  }) {
+    const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
+    if (row && row.ended === 0) return
+    this.sessionStart({
+      session_id, cwd: cwd ?? '', keys: keys ?? null, transcript: transcript ?? null, agent, agent_desktop,
+    })
+  }
+
   // A prompt submitted in the terminal (UserPromptSubmit hook).
-  userPrompt({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
+  userPrompt({ session_id, cwd, text, keys, transcript, agent, agent_desktop }: {
+    session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null
+    agent?: string; agent_desktop?: boolean
+  }) {
+    this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
     this.claim(session_id, keys ?? null)
     this.setActive(session_id, true) // a submitted prompt starts a turn
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
@@ -1007,9 +1024,11 @@ export class Watcher {
   }
 
   // PreToolUse: progress between replies. Read-only; the hook makes no decision.
-  activity({ session_id, cwd, tool_name, tool_input, keys, transcript }: {
+  activity({ session_id, cwd, tool_name, tool_input, keys, transcript, agent, agent_desktop }: {
     session_id: string; cwd: string; tool_name: string; tool_input: unknown; keys?: string | null; transcript?: string | null
+    agent?: string; agent_desktop?: boolean
   }) {
+    this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
     this.claim(session_id, keys ?? null)
     this.setActive(session_id, true) // tools run only inside a turn
     this.texts(session_id, transcript) // what the agent said before this tool call

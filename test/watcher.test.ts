@@ -925,6 +925,22 @@ test('tool activity: a compact, one-line summary and a detail, never the whole i
   expect(toolSummary('write_file', { TargetFile: '/w/app/a.ts', CodeContent: 'secret' }).detail).toBe('/w/app/a.ts')
 })
 
+test('a hook revives a conversation resumed inside the agent UI', () => {
+  const { w } = typing()
+  w.end('s1', 'test')
+  expect((w.db.query('select ended from sessions where id = ?').get('s1') as { ended: number }).ended).toBe(1)
+
+  // agy's -c / picker resumes an existing conversation without firing SessionStart; its first
+  // prompt hook is proof the session is live again.
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'resumed', keys: '/tmp/k.sock', agent: 'agy' })
+  expect(w.db.query('select agent, ended from sessions where id = ?').get('s1'))
+    .toEqual({ agent: 'agy', ended: 0 })
+  const start = out(w).filter((m) => m.type === 'session_start').at(-1)
+  expect(start?.session_id).toBe('s1')
+  expect(start?.body.agent).toBe('agy')
+  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1)?.body.text).toBe('resumed')
+})
+
 test('only the newest activity stays queued for delivery', () => {
   const { w } = typing()
   w.activity({ session_id: 's1', cwd: '/x', tool_name: 'Read', tool_input: { file_path: '/x/a.ts' } })

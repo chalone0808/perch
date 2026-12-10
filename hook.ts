@@ -161,12 +161,16 @@ try {
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'prompt':
-      await call('/hook/prompt', { session_id, cwd, text: payload.text ?? '', keys, transcript })
+      await call('/hook/prompt', {
+        session_id, cwd, text: payload.text ?? '', keys, transcript,
+        agent: payload.agent, agent_desktop: payload.agent_desktop,
+      })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'tool': {
       await call('/hook/tool', {
         session_id, cwd, tool_name: payload.tool_name, tool_input: payload.tool_input, keys, transcript,
+        agent: payload.agent, agent_desktop: payload.agent_desktop,
       })
       if (alsoCheckPermission && !agentOwnsApprovals) {
         const decision = await requestPermission({
