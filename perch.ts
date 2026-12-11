@@ -333,7 +333,7 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
     if (!(await ensureWatcher())) process.exit(1)
     console.log(`${res.changed ? 'installed' : 'verified'} ${adapter.displayName} hooks in ${res.configPath}`)
     if (adapter.id === 'codex') {
-      console.log('Trust the Perch hooks in Codex\'s /hooks view the first time.')
+      console.log('Trust the Perch hooks the first time: Codex CLI shows them in /hooks, Codex Desktop in app settings.')
       const hint = codexHooksHint(homedir())
       if (hint) console.error(hint)
     }
