@@ -925,6 +925,14 @@ test('tool activity: a compact, one-line summary and a detail, never the whole i
   expect(toolSummary('write_file', { TargetFile: '/w/app/a.ts', CodeContent: 'secret' }).detail).toBe('/w/app/a.ts')
 })
 
+test('a prompt hook trailing newline does not render a blank line', () => {
+  const { w } = typing()
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'from desktop\n' })
+  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1)?.body.text).toBe('from desktop')
+  w.userPrompt({ session_id: 's1', cwd: '/x', text: 'line one\nline two\n\n' })
+  expect(out(w).filter((m) => m.type === 'user_prompt').at(-1)?.body.text).toBe('line one\nline two')
+})
+
 test('a hook revives a conversation resumed inside the agent UI', () => {
   const { w } = typing()
   w.end('s1', 'test')

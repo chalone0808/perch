@@ -1018,9 +1018,12 @@ export class Watcher {
     // for the turn to end.
     const wasBlocked = this.blocked.delete(session_id)
     if (this.modal.delete(session_id) || wasBlocked) void this.flush(session_id)
-    const note = taskNote(text)
+    // Submitting with Enter can leave the trailing newline in the agent's prompt payload; it would
+    // render as an empty line at the end of the phone bubble. Internal newlines are preserved.
+    const display = text.replace(/[\r\n]+$/, '')
+    const note = taskNote(display)
     if (note) return void this.emit('task_note', session_id, { cwd, ...note }, this.away)
-    this.emit('user_prompt', session_id, { cwd, text })
+    this.emit('user_prompt', session_id, { cwd, text: display })
   }
 
   // PreToolUse: progress between replies. Read-only; the hook makes no decision.
