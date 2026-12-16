@@ -117,6 +117,22 @@ export interface AgentAdapter {
    */
   readonly promptAcceptance?: 'transcript' | 'hook' | 'typed'
 
+  /**
+   * Keystrokes that answer the agent's own approval prompt. When set (and the session has a
+   * Perch PTY), the approval hook hands the decision to the CLI so its prompt stays visible,
+   * and a phone decision is relayed as the matching key instead of hook output.
+   */
+  readonly approvalKeys?: { approve: string; deny: string }
+
+  /**
+   * Resolves the key from the captured approval menu itself, for agents whose options are
+   * numbered or ordered per prompt. Takes precedence over `approvalKeys`.
+   */
+  readonly approvalKeyFromScreen?: (snap: { lines: string[] }, action: 'approve' | 'deny') => string | null
+
+  /** Whether a captured terminal screen still shows that approval prompt. */
+  readonly approvalVisible?: (snap: { lines: string[] }) => boolean
+
   /** Translate an incoming hook payload into a Perch watcher request, or `null` to ignore. */
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null
 

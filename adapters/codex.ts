@@ -61,6 +61,16 @@ export const codexAdapter: AgentAdapter = {
   supportsPty: true,
   inlineShellPrefixes: ['!'],
   inlineShellAcceptance: 'typed',
+  // Codex confirms a submitted prompt through its UserPromptSubmit hook. Trust the hook rather
+  // than the rollout transcript: newer Codex builds compress rollouts (`.jsonl.zst`), which the
+  // plain-text reader cannot parse, so a message the agent took would otherwise be reported lost.
+  promptAcceptance: 'hook',
+  // Codex's approval overlay defaults (tui.keymap.approval): `y` approves the primary option,
+  // `d` denies without guidance. The overlay is drawn only after PermissionRequest hooks return
+  // no decision, so Perch lets the terminal own the prompt and relays a phone answer as a key.
+  approvalKeys: { approve: 'y', deny: 'd' },
+  approvalVisible: (snap) => snap.lines.some((line) =>
+    /Yes, (proceed|just this once)|No, continue without running it/i.test(line)),
 
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null {
     const { event, raw, env } = ctx
@@ -140,6 +150,8 @@ export const codexAdapter: AgentAdapter = {
         SessionEnd: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'end'), timeout: 3 }] }],
         UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'prompt'), timeout: 10 }] }],
         PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: 10 }] }],
+        // Closes a pending phone card when the terminal answers the approval prompt itself.
+        PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }] }],
         PermissionRequest: [{ matcher: '.*', hooks: [{ type: 'command', command: hookCmd(opts, 'permission'), timeout: opts.permissionTimeout }] }],
         Stop: [{ matcher: '', hooks: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }] }],
       },

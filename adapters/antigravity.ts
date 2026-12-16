@@ -76,6 +76,8 @@ function buildAntigravityHookEntry(opts: HookConfigOptions): Record<string, unkn
         hooks: [{ type: 'command', command: hookCmd(opts, 'tool'), timeout: opts.permissionTimeout }],
       },
     ],
+    // Closes a pending phone card when the terminal answers the approval prompt itself.
+    PostToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: hookCmd(opts, 'result'), timeout: 10 }] }],
     Stop: [{ type: 'command', command: hookCmd(opts, 'stop'), timeout: 10 }],
   }
 }
@@ -227,6 +229,27 @@ export const agyAdapter: AgentAdapter = {
   inlineShellPrefixes: ['!'],
   inlineShellAcceptance: 'typed',
   promptAcceptance: 'hook',
+  // agy's approval prompt is a numbered list that submits on the number key, e.g.
+  //   1. Yes, allow creation
+  //   2. Yes, and always allow non-workspace access
+  //   3. No, deny creation
+  // Parse the visible option instead of assuming its position: hook-triggered prompts can offer
+  // fewer choices than ordinary ones. The first plain Yes/Allow option is the one-time approval.
+  approvalKeyFromScreen: (snap, action) => {
+    const options = snap.lines.map((line) => {
+      const m = /^\s*>?\s*(\d+)[.)]\s+(.*)$/.exec(line)
+      return m ? { key: m[1]!, label: m[2]! } : null
+    }).filter((o): o is { key: string; label: string } => o !== null)
+    const pick = action === 'deny'
+      ? (o: { label: string }) => /^(no|deny)\b/i.test(o.label)
+      : (o: { label: string }) => /^(yes|allow|approve)\b/i.test(o.label) && !/always/i.test(o.label)
+    return options.find(pick)?.key ?? null
+  },
+  approvalVisible: (snap) => {
+    const numbered = snap.lines.filter((line) => /^\s*>?\s*\d+[.)]\s+/.test(line))
+    return numbered.some((l) => /^\s*>?\s*\d+[.)]\s+(yes|allow|approve)\b/i.test(l)) &&
+      numbered.some((l) => /^\s*>?\s*\d+[.)]\s+(no|deny)\b/i.test(l))
+  },
   normalizeHook: normalizeAntigravityHook,
   formatPermissionOutput: formatAntigravityPermissionOutput,
   // `allow` defers to Antigravity's own policy; it does not approve the tool.

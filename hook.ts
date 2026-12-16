@@ -74,6 +74,8 @@ async function permissionByPolling(req: {
     try {
       const res = await call('/hook/permission', { ...req, request_id, poll: true }, { timeout: 75_000 })
       if (res.request_id == null) return null // home: the terminal prompt handles it
+      // The CLI owns the decision so its prompt stays visible; the phone card relays a key.
+      if (res.defer) return null
       if (res.decision) return res.decision
       if (res.status === 'expired') return null
     } catch {}

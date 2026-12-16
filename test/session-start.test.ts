@@ -197,6 +197,8 @@ describe('watcher start/end flow', () => {
       session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true,
       anchor: { pid: 99, started: 'today' },
     })
+    // Real activity announces the desktop session, so its end is reported to the phone.
+    w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'antigravity', agent_desktop: true })
     w.anchorAlive = () => true
     w.reconcile()
     expect(out(w).map((m) => m.type)).not.toContain('session_end')

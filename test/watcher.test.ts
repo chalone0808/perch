@@ -28,6 +28,8 @@ const typing = ({ away = true } = {}) => {
   return { w, sent }
 }
 const PASTE = (t: string) => `\x1b[200~${t}\x1b[201~`
+// An agent app's own model request (Codex Desktop's suggested next message), not a user message.
+const SUGGESTION = 'This is an app-generated request for a suggested next user message. The user did not write this message.'
 // Phone keys for echo gating; only their names matter here.
 const KEY_A = 'A'.repeat(43), KEY_B = 'B'.repeat(43), KEY_C = 'C'.repeat(43)
 const setPhones = (w: Watcher, phones: { name: string; pubkey: string; phone_echo?: number | boolean }[]) =>
@@ -224,6 +226,7 @@ test('Codex inline-shell commands are delivered on successful typing', async () 
 test('reconcile only uses a long backstop for desktop sessions', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true })
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'antigravity', agent_desktop: true })
   w.db.run(`update sessions set updated = ? where id = 'desk'`, [new Date(Date.now() - w.desktopCleanupMs - 60_000).toISOString()])
   w.reconcile()
   expect(out(w).map((m) => m.type)).toContain('session_end')
@@ -299,12 +302,106 @@ test('agy prompts fail visibly when neither the transcript nor hook confirms the
 test('desktop sessions appear in snapshots and honor an explicit end', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'codex', agent_desktop: true })
   setPhones(w, [{ name: 'iPhone', pubkey: KEY_A, e2e: 2, phone_echo: 1 }])
   w.snapshotTo(KEY_A)
   const started = out(w).find((m) => m.type === 'session_start' && m.session_id === 'desk')
   expect(started?.body.agent_desktop).toBe(true)
   expect(w.endFromHook({ session_id: 'desk', reason: 'other', keys: null })).toBe(true)
   expect(out(w).map((m) => m.type)).toContain('session_end')
+})
+
+test('an app-generated suggestion request never creates or announces a session', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 'sug', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.userPrompt({ session_id: 'sug', cwd: '/x', text: SUGGESTION, keys: null, agent: 'codex', agent_desktop: true })
+  expect(out(w).map((m) => m.type)).not.toContain('session_start')
+  expect(out(w).map((m) => m.type)).not.toContain('user_prompt')
+
+  // The model's answer to that request is the suggestion JSON; it must not become a reply.
+  await w.stop({ session_id: 'sug', cwd: '/x', text: '{"suggestion":"next"}', keys: null })
+  expect(out(w).map((m) => m.type)).not.toContain('agent_reply')
+
+  w.endFromHook({ session_id: 'sug', reason: 'other', keys: null })
+  expect(out(w).map((m) => m.type)).not.toContain('session_end')
+})
+
+test('a phone answer to a terminal-owned approval is typed into the CLI prompt', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  w.keys = async (_sock, data) => (sent.push(data), true)
+  w.sessionStart({ session_id: 'cx', cwd: '/x', keys: '/tmp/k.sock', agent: 'codex' })
+  w.away = true
+  w.screen = async () => ({
+    cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: true,
+    lines: ['Yes, proceed', 'No, continue without running it'],
+  }) as any
+
+  const res = await w.startPermission({ session_id: 'cx', tool_name: 'Bash', tool_input: {}, keys: '/tmp/k.sock' })
+  expect(res).toMatchObject({ defer: true })
+  const row = w.db.query('select id from pending_perms where session_id = ?').get('cx') as { id: string }
+  w.receive(msg('decision', { request_id: row.id, behavior: 'allow' }, 'cx'))
+  expect(await waitFor(() => sent.includes('y'))).toBe(true)
+  expect(await waitFor(() => out(w).some((m) => m.type === 'decision_result' && m.body.ok === true))).toBe(true)
+})
+
+test('an agy phone answer presses the numbered menu option', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  w.keys = async (_sock, data) => (sent.push(data), true)
+  w.sessionStart({ session_id: 'ag', cwd: '/x', keys: '/tmp/a.sock', agent: 'agy' })
+  w.away = true
+  w.screen = async () => ({
+    cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: false,
+    lines: [
+      'Allow creation of this file?',
+      '> 1. Yes, allow creation',
+      '  2. Yes, and always allow non-workspace access',
+      '  3. No, deny creation',
+    ],
+  }) as any
+
+  const res = await w.startPermission({ session_id: 'ag', tool_name: 'write_file', tool_input: {}, keys: '/tmp/a.sock' })
+  expect(res).toMatchObject({ defer: true })
+  const row = w.db.query('select id from pending_perms where session_id = ?').get('ag') as { id: string }
+  w.receive(msg('decision', { request_id: row.id, behavior: 'deny' }, 'ag'))
+  expect(await waitFor(() => sent.includes('3'))).toBe(true)
+  expect(await waitFor(() => out(w).some((m) => m.type === 'decision_result' && m.body.ok === true))).toBe(true)
+})
+
+test('a phone answer is not typed once the CLI prompt is gone', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  w.keys = async (_sock, data) => (sent.push(data), true)
+  w.sessionStart({ session_id: 'cx', cwd: '/x', keys: '/tmp/k.sock', agent: 'codex' })
+  w.away = true
+  // Answered at the terminal: the approval overlay is no longer on screen.
+  w.screen = async () => ({ cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 2, menu: false, lines: ['$ '] }) as any
+
+  await w.startPermission({ session_id: 'cx', tool_name: 'Bash', tool_input: {}, keys: '/tmp/k.sock' })
+  const row = w.db.query('select id from pending_perms where session_id = ?').get('cx') as { id: string }
+  w.receive(msg('decision', { request_id: row.id, behavior: 'deny' }, 'cx'))
+  expect(await waitFor(() => out(w).some((m) => m.type === 'request_expired'))).toBe(true)
+  await Bun.sleep(20)
+  expect(sent).toEqual([])
+  expect(out(w).some((m) => m.type === 'decision_result' && m.body.ok === false)).toBe(true)
+})
+
+test('a desktop session appears when the user actually prompts it', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  expect(out(w).map((m) => m.type)).not.toContain('session_start')
+
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'real question', keys: null, agent: 'codex', agent_desktop: true })
+  const types = out(w).map((m) => m.type)
+  expect(types).toContain('session_start')
+  expect(types.indexOf('session_start')).toBeLessThan(types.indexOf('user_prompt'))
+
+  // A suggestion request in an already-live chat stays invisible and its JSON stays out of the thread.
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: SUGGESTION, keys: null, agent: 'codex', agent_desktop: true })
+  await w.stop({ session_id: 'desk', cwd: '/x', text: '{"suggestion":"follow up"}', keys: null })
+  const replies = out(w).filter((m) => m.type === 'agent_reply').map((m) => m.body.text)
+  expect(replies).not.toContain('{"suggestion":"follow up"}')
 })
 
 test('a swallowed Enter is pressed again; text Claude Code never takes is reported, not delivered', async () => {

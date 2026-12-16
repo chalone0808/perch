@@ -133,6 +133,12 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
+/// An agent app's own model request — Codex Desktop's suggested next user message, for example.
+/// It arrives through UserPromptSubmit like a typed prompt but is not one: it must never become a
+/// user bubble, a session card, or (via its Stop hook) an agent reply.
+export const isAppGeneratedPrompt = (text: string) =>
+  /^\s*(?:<USER_REQUEST>\s*)?This is an app-generated request for a suggested next user message\./i.test(text)
+
 // Codex response_item message content is an array of typed blocks; Claude uses a string.
 function messageText(content: unknown): string | null {
   if (typeof content === 'string') return content
@@ -576,6 +582,9 @@ export class Watcher {
   // Desktop agents have no launcher socket to watch. This is only a long cleanup backstop; the
   // phone soft-hides inactive chats, and a killed desktop app is detected by its process anchor.
   desktopCleanupMs = 90 * 24 * 3600_000
+  // Sessions whose current turn is an app-generated request, keyed to when it arrived. Their Stop
+  // hook is the app's own answer, not a reply, so it must be dropped instead of surfaced.
+  generatedTurns = new Map<string, number>()
   // Phone-initiated CLI sessions. One in-flight start at a time avoids hook-file races.
   startTimeoutMs = 20_000
   maxPendingStarts = 1
@@ -591,11 +600,12 @@ export class Watcher {
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
-        decision text, decided_at integer, expired integer not null default 0);
+        decision text, decided_at integer, expired integer not null default 0,
+        terminal integer not null default 0);
       create table if not exists kv (k text primary key, v text);
       create table if not exists paired_phones (
         pubkey text primary key, name text not null,
@@ -630,6 +640,15 @@ export class Watcher {
     if (!sessionCols.has('anchor_started')) this.db.run('alter table sessions add column anchor_started text')
     if (!sessionCols.has('anchor_missing_since')) this.db.run('alter table sessions add column anchor_missing_since text')
     if (!sessionCols.has('phone_owned')) this.db.run('alter table sessions add column phone_owned integer not null default 0')
+    // Desktop sessions stay off the phone until real activity: the app's own model requests
+    // (prompt suggestions) open hook threads that must not become session cards.
+    if (!sessionCols.has('announced')) this.db.run('alter table sessions add column announced integer not null default 1')
+
+    const permCols = new Set(
+      (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
+    )
+    // CLI approvals the terminal owns: the phone answer is relayed as a key, not hook output.
+    if (!permCols.has('terminal')) this.db.run('alter table pending_perms add column terminal integer not null default 0')
 
     let directId = this.get('direct_id')
     if (!directId) {
@@ -696,7 +715,7 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where ended = 0 order by updated desc`)
+    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where ended = 0 and announced = 1 order by updated desc`)
       .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
@@ -743,6 +762,17 @@ export class Watcher {
       this.emit('agent_reply', session_id, { text, partial: true }, this.away, undefined, false, true)
     }
     if (final && !seen) { r.sent.push(final); if (r.sent.length > 10) r.sent.shift() }
+  }
+
+  /// Advance the transcript read position past output that must not surface (the answer to one of
+  /// the app's own requests), without emitting any reply.
+  private skipTexts(session_id: string, path?: string | null) {
+    if (!path) return
+    let size = 0
+    try { size = statSync(path).size } catch { return }
+    const r = this.read.get(session_id)
+    if (r && r.path === path) { r.offset = size; r.sent = [] }
+    else this.read.set(session_id, { path, offset: size, sent: [] })
   }
 
   /// Read new assistant text without a Stop-hook final, marking the last block final. Used for
@@ -815,8 +845,8 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
@@ -825,17 +855,36 @@ export class Watcher {
     // phone ownership. A different keys socket is a new process and needs a fresh phone start.
     const phoneOwned = existing?.phone_owned === 1 && keys !== null &&
       existing.keys === keys && existing.cwd === cwd ? 1 : 0
+    // A new desktop session is held back: the app may have opened this thread for its own model
+    // request (a suggested next message), which must never become a card. A real prompt or tool
+    // announces it through `announce()`.
+    const announced = existing ? existing.announced === 1 : !agentDesktop
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned)
-        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?)`,
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned],
+        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced)
+        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?)`,
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0],
     )
-    this.emit('session_start', session_id, {
-      cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
-    })
-    this.refreshCommands(session_id, cwd, true)
+    if (announced) {
+      this.emit('session_start', session_id, {
+        cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
+      })
+      this.refreshCommands(session_id, cwd, true)
+    }
     this.resolvePendingStart(keys, session_id, cwd)
+  }
+
+  /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
+  /// by an app's own model requests stay invisible until then.
+  announce(session_id: string) {
+    const row = this.db.query('select cwd, agent, agent_desktop, announced from sessions where id = ?')
+      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number } | null
+    if (!row || row.announced === 1) return
+    this.db.run('update sessions set announced = 1 where id = ?', [session_id])
+    this.emit('session_start', session_id, {
+      cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude', agent_desktop: row.agent_desktop === 1,
+    })
+    this.refreshCommands(session_id, row.cwd, true)
   }
 
   // One `perch claude` terminal runs one conversation at a time. `/resume` (or `/clear`) switches
@@ -906,8 +955,9 @@ export class Watcher {
 
   // The conversation ended or was replaced. Deliveries for it fail visibly.
   end(session_id: string, reason: string) {
-    const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
+    const row = this.db.query('select ended, announced from sessions where id = ?').get(session_id) as { ended: number; announced: number } | null
     if (row && row.ended === 1) return // already ended
+    this.generatedTurns.delete(session_id)
     this.clearLatePoll(session_id)
     this.confirmed = this.confirmed.filter((c) => c.session !== session_id)
     this.turnPrompt.delete(session_id)
@@ -922,7 +972,9 @@ export class Watcher {
       this.db.run(`update inbox set state = 'failed' where session_id = ? and state = 'queued'`, [session_id])
       this.emit('delivery_failed', session_id, { ids: queued.map((r) => r.id), error: 'session ended' }, this.away)
     }
-    this.emit('session_end', session_id, { reason })
+    // A session the phone was never told about (an app-generated thread) must not produce a card
+    // on its way out either.
+    if (row && row.announced === 1) this.emit('session_end', session_id, { reason })
   }
 
   // A pending approval cannot outlive the turn that asked it. When a turn stops, a question was
@@ -992,7 +1044,16 @@ export class Watcher {
     session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null
     agent?: string; agent_desktop?: boolean
   }) {
+    if (isAppGeneratedPrompt(text)) {
+      // The app's own model request — never a session, a bubble, or a turn. Remember it so its
+      // Stop hook (which carries the suggestion JSON) is dropped instead of shown as a reply.
+      const now = Date.now()
+      for (const [id, at] of this.generatedTurns) if (now - at > 60 * 60_000) this.generatedTurns.delete(id)
+      this.generatedTurns.set(session_id, now)
+      return
+    }
     this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
+    this.announce(session_id)
     this.claim(session_id, keys ?? null)
     this.setActive(session_id, true) // a submitted prompt starts a turn
     this.texts(session_id, transcript) // leftovers from an interrupted turn (no Stop hook after Esc)
@@ -1031,7 +1092,9 @@ export class Watcher {
     session_id: string; cwd: string; tool_name: string; tool_input: unknown; keys?: string | null; transcript?: string | null
     agent?: string; agent_desktop?: boolean
   }) {
+    if (this.generatedTurns.has(session_id)) return
     this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
+    this.announce(session_id)
     this.claim(session_id, keys ?? null)
     this.setActive(session_id, true) // tools run only inside a turn
     this.texts(session_id, transcript) // what the agent said before this tool call
@@ -1054,23 +1117,33 @@ export class Watcher {
 
   stop({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
     this.claim(session_id, keys ?? null)
-    const agent = (this.db.query('select agent from sessions where id = ?').get(session_id) as { agent: string | null } | null)?.agent
-    if (agent === 'agy' || agent === 'antigravity') {
-      // Antigravity's Stop payload has no assistant text. The IDE flushes its transcript before
-      // Stop; agy writes it a few seconds after, so poll until the final PLANNER_RESPONSE appears.
-      const got = this.lateTexts(session_id, transcript)
-      if (!got && transcript) this.pollLateTexts(session_id, transcript)
-      if (!got && text) {
-        const r = this.read.get(session_id)
-        if (r) { r.sent.push(text); if (r.sent.length > 10) r.sent.shift() }
+    const generated = this.generatedTurns.delete(session_id)
+    if (generated) {
+      // The model answered one of the app's own requests (a suggested next message). Its output is
+      // not a reply; skip to the end of the transcript so a later turn does not surface it.
+      this.skipTexts(session_id, transcript)
+    } else {
+      // A real turn that never announced its session (a desktop chat whose prompt hook was missed)
+      // still belongs on the phone; a generated turn never reaches here.
+      this.announce(session_id)
+      const agent = (this.db.query('select agent from sessions where id = ?').get(session_id) as { agent: string | null } | null)?.agent
+      if (agent === 'agy' || agent === 'antigravity') {
+        // Antigravity's Stop payload has no assistant text. The IDE flushes its transcript before
+        // Stop; agy writes it a few seconds after, so poll until the final PLANNER_RESPONSE appears.
+        const got = this.lateTexts(session_id, transcript)
+        if (!got && transcript) this.pollLateTexts(session_id, transcript)
+        if (!got && text) {
+          const r = this.read.get(session_id)
+          if (r) { r.sent.push(text); if (r.sent.length > 10) r.sent.shift() }
+          this.emit('agent_reply', session_id, { cwd, text }, this.away)
+        }
+      } else {
+        this.texts(session_id, transcript, text)
         this.emit('agent_reply', session_id, { cwd, text }, this.away)
       }
-    } else {
-      this.texts(session_id, transcript, text)
-      this.emit('agent_reply', session_id, { cwd, text }, this.away)
+      this.refreshCommands(session_id, cwd)
     }
     this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
-    this.refreshCommands(session_id, cwd)
     this.turnPrompt.delete(session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open
@@ -1112,6 +1185,18 @@ export class Watcher {
     if (!this.away) return { request_id: null } // home: the terminal's own prompt
     const id = typeof req.request_id === 'string' && req.request_id.length <= 64 ? req.request_id : randomUUID()
     const now = Date.now()
+    // A CLI that owns its approval prompt keeps it: the hook returns no verdict so the prompt is
+    // drawn, and a phone answer is relayed later as the agent's own shortcut key.
+    if (this.approvalRelay(req.session_id)) {
+      const fresh = this.db.run(
+        `insert or ignore into pending_perms (id, session_id, tool, input, created, last_poll, terminal) values (?, ?, ?, ?, ?, ?, 1)`,
+        [id, req.session_id, String(req.tool_name ?? ''), JSON.stringify(req.tool_input ?? null), now, now],
+      ).changes
+      if (fresh) this.emit('needs_attention', req.session_id, { request_id: id, tool_name: req.tool_name, tool_input: req.tool_input })
+      else this.db.run('update pending_perms set last_poll = ? where id = ?', [now, id])
+      this.setActive(req.session_id, true)
+      return { request_id: id, defer: true }
+    }
     const fresh = this.db.run(
       `insert or ignore into pending_perms (id, session_id, tool, input, created, last_poll) values (?, ?, ?, ?, ?, ?)`,
       [id, req.session_id, String(req.tool_name ?? ''), JSON.stringify(req.tool_input ?? null), now, now],
@@ -1148,6 +1233,47 @@ export class Watcher {
 
   private wakePermission(id: string, decision: Decision | null, expired = false) {
     for (const done of [...(this.permWaiters.get(id) ?? [])]) done(decision, expired)
+  }
+
+  /// Whether the session's CLI owns its own approval prompt (a Perch PTY, not a desktop app) and
+  /// its adapter can relay a phone answer as keystrokes.
+  approvalRelay(session_id: string): boolean {
+    const row = this.db.query('select keys, agent, agent_desktop from sessions where id = ?')
+      .get(session_id) as { keys: string | null; agent: string | null; agent_desktop: number } | null
+    if (!row || row.agent_desktop === 1 || !row.keys) return false
+    const adapter = getAdapter(row.agent)
+    return adapter?.approvalKeys != null || adapter?.approvalKeyFromScreen != null
+  }
+
+  /// Relays a phone decision into the CLI's own approval prompt. Only presses while that prompt
+  /// is still on screen: a terminal answer may have landed first, and a stray key would end up in
+  /// the composer instead.
+  private async answerTerminal(m: Msg, requestId: string, session_id: string, decision: Decision) {
+    const expire = (error: string) => {
+      this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ? and expired = 0', [Date.now(), requestId])
+      this.emit('request_expired', session_id, { request_id: requestId })
+      this.emit('decision_result', session_id, { ref: m.id, ok: false, error })
+    }
+    const row = this.db.query('select keys, agent from sessions where id = ?').get(session_id) as
+      { keys: string | null; agent: string | null } | null
+    const adapter = getAdapter(row?.agent)
+    if (!row?.keys || !adapter) return expire('request expired')
+    // The hook has just returned, so give the CLI a moment to draw its prompt before deciding the
+    // terminal already answered (a screen without it means the question is gone).
+    const showing = (snap: ScreenSnapshot | null) =>
+      snap != null && (this.hasMenu(snap) || adapter.approvalVisible?.(snap) === true)
+    let snap = await this.screen(row.keys)
+    for (let i = 0; i < 10 && !showing(snap); i++) {
+      await Bun.sleep(80)
+      snap = await this.screen(row.keys)
+    }
+    if (!snap || !showing(snap)) return expire('request expired')
+    const action = decision.behavior === 'deny' ? 'deny' : 'approve'
+    const key = adapter.approvalKeyFromScreen?.(snap, action) ??
+      (action === 'deny' ? adapter.approvalKeys?.deny : adapter.approvalKeys?.approve)
+    if (!key) return expire('request expired')
+    if (!(await this.type(session_id, [key]))) return expire('session ended')
+    this.emit('decision_result', session_id, { ref: m.id, ok: true })
   }
 
   // A hook re-asks every permWaitMs plus 1-10s of jitter. Missing two whole minutes means it is
@@ -1378,13 +1504,15 @@ export class Watcher {
       case 'decision': {
         if (typeof m.body.request_id !== 'string') return
         const requestId = m.body.request_id
-        const polled = this.db.query('select tool, input, expired from pending_perms where id = ?').get(requestId) as
-          { tool: string | null; input: string | null; expired: number } | null
+        const polled = this.db.query('select tool, input, expired, session_id, terminal from pending_perms where id = ?').get(requestId) as
+          { tool: string | null; input: string | null; expired: number; session_id: string; terminal: number } | null
         if (polled) {
           // Already expired at the terminal or by a timeout: tell the phone its answer is too late.
           if (polled.expired) return this.emit('decision_result', s, { ref: m.id, ok: false, error: 'request expired' })
           const decision = toDecision(polled.tool ?? '', polled.input ? JSON.parse(polled.input) : null, m.body)
           this.db.run('update pending_perms set decision = ?, decided_at = ? where id = ? and expired = 0', [JSON.stringify(decision), Date.now(), requestId])
+          // The CLI owns this prompt; no hook is waiting. Press the agent's own shortcut key.
+          if (polled.terminal) return void this.answerTerminal(m, requestId, polled.session_id, decision)
           this.wakePermission(requestId, decision)
           return
         }

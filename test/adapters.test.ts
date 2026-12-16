@@ -107,7 +107,7 @@ describe('codex adapter', () => {
       expect(installed.hooks.PreToolUse[1].hooks[0].command).toContain('--adapter codex tool')
       expect(installed.hooks.PermissionRequest[0].hooks[0].timeout).toBe(600)
       expect(installed.hooks.SessionEnd[0].hooks[0].timeout).toBe(3)
-      expect(installed.hooks.PostToolUse).toBeUndefined()
+      expect(installed.hooks.PostToolUse[0].hooks[0].command).toContain('--adapter codex result')
 
       // Idempotent second install
       const res2 = codexAdapter.installHooks!({
@@ -127,6 +127,7 @@ describe('codex adapter', () => {
       expect(after.hooks.PreToolUse[0].hooks[0].command).toBe('echo user-hook')
       expect(after.hooks.Legacy).toEqual({ keep: true })
       expect(after.hooks.SessionStart).toBeUndefined()
+      expect(after.hooks.PostToolUse).toBeUndefined()
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
@@ -190,6 +191,40 @@ describe('codex hooks feature hint', () => {
 })
 
 describe('antigravity & agy adapters', () => {
+  test('agy approval relay reads the numbered menu instead of assuming positions', () => {
+    const screen = (lines: string[]) => ({ lines })
+    expect(agyAdapter.approvalVisible!(screen([
+      'Allow creation of this file?',
+      '> 1. Yes, allow creation',
+      '  2. Yes, and always allow non-workspace access',
+      '  3. No, deny creation',
+      '  ↑/↓ Navigate · f full diff',
+    ]))).toBe(true)
+    // Approve takes the one-time option, never the "always allow" variant.
+    expect(agyAdapter.approvalKeyFromScreen!(screen([
+      '> 1. Yes, allow creation',
+      '  2. Yes, and always allow non-workspace access',
+      '  3. No, deny creation',
+    ]), 'approve')).toBe('1')
+    expect(agyAdapter.approvalKeyFromScreen!(screen([
+      '> 1. Yes, allow creation',
+      '  2. Yes, and always allow non-workspace access',
+      '  3. No, deny creation',
+    ]), 'deny')).toBe('3')
+    // A hook-triggered one-time prompt can offer fewer options; numbering is still read.
+    expect(agyAdapter.approvalKeyFromScreen!(screen([
+      'Run this command?',
+      '  1. Allow once',
+      '  2. Deny',
+    ]), 'approve')).toBe('1')
+    expect(agyAdapter.approvalKeyFromScreen!(screen([
+      'Run this command?',
+      '  1. Allow once',
+      '  2. Deny',
+    ]), 'deny')).toBe('2')
+    expect(agyAdapter.approvalVisible!(screen(['$ echo hi']))).toBe(false)
+  })
+
   test('merges and uninstalls only the "perch" key in ~/.gemini/config/hooks.json', () => {
     const home = mkdtempSync(join(tmpdir(), 'perch-agy-'))
     try {
@@ -214,7 +249,7 @@ describe('antigravity & agy adapters', () => {
       expect(installed.perch.enabled).toBe(true)
       expect(installed.perch.SessionStart[0].command).toContain('--adapter antigravity start')
       expect(installed.perch.PreToolUse[0].matcher).toBe('*')
-      expect(installed.perch.PostToolUse).toBeUndefined()
+      expect(installed.perch.PostToolUse[0].hooks[0].command).toContain('--adapter antigravity result')
 
       const un = antigravityAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch') })
       expect(un.removed).toBe(true)
@@ -431,15 +466,24 @@ describe('end-to-end hook.ts against Watcher', () => {
       expect(startMsg.body.agent).toBe('codex')
       expect(startMsg.body.agent_desktop).toBe(false)
 
-      // Away mode + permission deny -> Codex receives its PermissionRequest hook output
+      // Away mode: the CLI keeps its own approval prompt, and a phone answer is typed into it.
       env.w.away = true
+      const sent: string[] = []
+      env.w.keys = async (_sock: string, data: string) => (sent.push(data), true)
+      env.w.screen = async () => ({
+        cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: true,
+        lines: ['Yes, proceed', 'No, continue without running it'],
+      }) as any
       const pPerm = env.runHook(
         ['--adapter', 'codex', 'permission'],
         { session_id: 'cx-e2e', cwd: '/repo/codex', tool_name: 'Bash', tool_input: { command: 'rm -rf /' } },
         { PERCH_KEYS: '/tmp/fake.sock', PERCH_AGENT: 'codex', PERCH_AGENT_DESKTOP: '0' },
       )
 
-      // Wait for pending_perms row, then answer deny from phone
+      expect(await pPerm.exited).toBe(0)
+      // No hook verdict: Codex draws the prompt itself.
+      expect((await new Response(pPerm.stdout).text()).trim()).toBe('')
+
       let reqId = ''
       for (let i = 0; i < 40 && !reqId; i++) {
         await Bun.sleep(25)
@@ -447,6 +491,10 @@ describe('end-to-end hook.ts against Watcher', () => {
         if (row) reqId = row.id
       }
       expect(reqId).not.toBe('')
+      const attention = (env.w.db.query('select json from outbox order by seq').all() as { json: string }[])
+        .map((r) => JSON.parse(r.json)).find((m) => m.type === 'needs_attention')
+      expect(attention?.body.request_id).toBe(reqId)
+
       env.w.receive({
         id: 'dec-1',
         ts: new Date().toISOString(),
@@ -454,15 +502,15 @@ describe('end-to-end hook.ts against Watcher', () => {
         session_id: 'cx-e2e',
         body: { request_id: reqId, behavior: 'deny', message: 'Blocked on phone' },
       })
-
-      expect(await pPerm.exited).toBe(0)
-      const stdout = await new Response(pPerm.stdout).text()
-      expect(JSON.parse(stdout.trim())).toEqual({
-        hookSpecificOutput: {
-          hookEventName: 'PermissionRequest',
-          decision: { behavior: 'deny', message: 'Blocked on phone' },
-        },
-      })
+      for (let i = 0; i < 40 && !sent.length; i++) await Bun.sleep(25)
+      expect(sent).toEqual(['d'])
+      let result: any
+      for (let i = 0; i < 40 && !result; i++) {
+        await Bun.sleep(25)
+        result = (env.w.db.query('select json from outbox order by seq').all() as { json: string }[])
+          .map((r) => JSON.parse(r.json)).find((m) => m.type === 'decision_result')
+      }
+      expect(result?.body.ok).toBe(true)
     } finally {
       env.cleanup()
     }
@@ -482,10 +530,10 @@ describe('end-to-end hook.ts against Watcher', () => {
       )
       expect(await pStart.exited).toBe(0)
 
-      const outbox = env.w.db.query('select json from outbox order by seq').all() as { json: string }[]
-      const startMsg = outbox.map((r) => JSON.parse(r.json)).find((m) => m.type === 'session_start')
-      expect(startMsg.body.agent).toBe('antigravity')
-      expect(startMsg.body.agent_desktop).toBe(true)
+      // A desktop thread stays off the phone until it has real activity.
+      const events = () => (env.w.db.query('select json from outbox order by seq').all() as { json: string }[])
+        .map((r) => JSON.parse(r.json))
+      expect(events().map((m) => m.type)).not.toContain('session_start')
 
       // Away mode + PreToolUse(run_command) -> allow from phone -> auto_approve
       env.w.away = true
@@ -507,6 +555,10 @@ describe('end-to-end hook.ts against Watcher', () => {
         if (row) reqId = row.id
       }
       expect(reqId).not.toBe('')
+      // The tool proves a real turn, so the session is announced now.
+      const startMsg = events().find((m) => m.type === 'session_start')
+      expect(startMsg.body.agent).toBe('antigravity')
+      expect(startMsg.body.agent_desktop).toBe(true)
       env.w.receive({
         id: 'dec-2',
         ts: new Date().toISOString(),
