@@ -608,7 +608,10 @@ describe('phone-started launch args', () => {
     }
     try {
       delete process.env.PERCH_START_REF
-      expect(codexAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
+      // Codex runs without its app-server daemon so hooks inherit this launcher's env.
+      expect(codexAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--no-daemon', '--model', 'x'])
+      expect(codexAdapter.buildLaunchSpec!({ ...base, args: ['--no-daemon', '--model', 'x'] }).args)
+        .toEqual(['--no-daemon', '--model', 'x'])
       expect(agyAdapter.buildLaunchSpec!({ ...base }).args).toEqual(['--model', 'x'])
       // The agent's skip-permissions flag becomes the generic approval policy; a normal launch
       // keeps Perch gating.
@@ -617,12 +620,12 @@ describe('phone-started launch args', () => {
 
       process.env.PERCH_START_REF = 'ref-1'
       expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
-        .toEqual(['--model', 'x', '--', 'hello'])
+        .toEqual(['--no-daemon', '--model', 'x', '--', 'hello'])
       expect(agyAdapter.buildLaunchSpec!({ ...base, initialPrompt: 'hello' }).args)
         .toEqual(['--add-dir', '/work', '--prompt-interactive=hello', '--model', 'x'])
       // A prompt starting with `-` must stay a prompt for both agents.
       expect(codexAdapter.buildLaunchSpec!({ ...base, initialPrompt: '--help' }).args)
-        .toEqual(['--model', 'x', '--', '--help'])
+        .toEqual(['--no-daemon', '--model', 'x', '--', '--help'])
       expect(agyAdapter.buildLaunchSpec!({ ...base, initialPrompt: '--help' }).args)
         .toEqual(['--add-dir', '/work', '--prompt-interactive=--help', '--model', 'x'])
     } finally {

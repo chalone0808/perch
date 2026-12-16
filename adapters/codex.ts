@@ -202,13 +202,17 @@ export const codexAdapter: AgentAdapter = {
 
   buildLaunchSpec(opts: LaunchSpecOptions): LaunchSpec {
     this.installHooks!(opts)
+    // Codex 0.178 hands the TUI to a persistent app-server daemon, whose hooks run in the
+    // daemon's environment, so this launcher's PERCH_KEYS would never reach them (the session
+    // would look like a desktop app). Run the server in-process for Perch launches.
+    const args = opts.args.includes('--no-daemon') ? opts.args : ['--no-daemon', ...opts.args]
     return {
       bin: 'codex',
       // Codex starts a thread, and fires SessionStart, only once it has a prompt. `--` keeps a
       // prompt starting with `-` from being parsed as another flag.
       args: opts.initialPrompt && process.env.PERCH_START_REF
-        ? [...opts.args, '--', opts.initialPrompt]
-        : opts.args,
+        ? [...args, '--', opts.initialPrompt]
+        : args,
       env: {
         ...process.env,
         PERCH_KEYS: opts.keysSock,
