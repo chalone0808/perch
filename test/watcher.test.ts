@@ -334,7 +334,10 @@ test('a phone answer to a terminal-owned approval is typed into the CLI prompt',
   w.away = true
   w.screen = async () => ({
     cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: true,
-    lines: ['Yes, proceed', 'No, continue without running it'],
+    lines: [
+      { text: 'Yes, proceed', highlight: false, selected: true },
+      { text: 'No, continue without running it', highlight: false, selected: false },
+    ],
   }) as any
 
   const res = await w.startPermission({ session_id: 'cx', tool_name: 'Bash', tool_input: {}, keys: '/tmp/k.sock' })
@@ -353,11 +356,12 @@ test('an agy phone answer presses the numbered menu option', async () => {
   w.away = true
   w.screen = async () => ({
     cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: false,
+    // The launcher reports screen cells, not plain strings.
     lines: [
-      'Allow creation of this file?',
-      '> 1. Yes, allow creation',
-      '  2. Yes, and always allow non-workspace access',
-      '  3. No, deny creation',
+      { text: 'Allow creation of this file?', highlight: false, selected: false },
+      { text: '> 1. Yes, allow creation', highlight: false, selected: true },
+      { text: '  2. Yes, and always allow non-workspace access', highlight: false, selected: false },
+      { text: '  3. No, deny creation', highlight: false, selected: false },
     ],
   }) as any
 
@@ -371,12 +375,16 @@ test('an agy phone answer presses the numbered menu option', async () => {
 
 test('a phone answer is not typed once the CLI prompt is gone', async () => {
   const w = new Watcher(':memory:', { home: HOME })
+  w.terminalPromptWaitMs = 300
   const sent: string[] = []
   w.keys = async (_sock, data) => (sent.push(data), true)
   w.sessionStart({ session_id: 'cx', cwd: '/x', keys: '/tmp/k.sock', agent: 'codex' })
   w.away = true
   // Answered at the terminal: the approval overlay is no longer on screen.
-  w.screen = async () => ({ cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 2, menu: false, lines: ['$ '] }) as any
+  w.screen = async () => ({
+    cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 2, menu: false,
+    lines: [{ text: '$ ', highlight: false, selected: false }],
+  }) as any
 
   await w.startPermission({ session_id: 'cx', tool_name: 'Bash', tool_input: {}, keys: '/tmp/k.sock' })
   const row = w.db.query('select id from pending_perms where session_id = ?').get('cx') as { id: string }

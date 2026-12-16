@@ -472,7 +472,10 @@ describe('end-to-end hook.ts against Watcher', () => {
       env.w.keys = async (_sock: string, data: string) => (sent.push(data), true)
       env.w.screen = async () => ({
         cols: 80, rows: 24, cursor: { row: 0, col: 0 }, version: 1, menu: true,
-        lines: ['Yes, proceed', 'No, continue without running it'],
+        lines: [
+          { text: 'Yes, proceed', highlight: false, selected: true },
+          { text: 'No, continue without running it', highlight: false, selected: false },
+        ],
       }) as any
       const pPerm = env.runHook(
         ['--adapter', 'codex', 'permission'],

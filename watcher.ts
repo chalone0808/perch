@@ -1008,8 +1008,10 @@ export class Watcher {
   }) {
     if (!session_id) return
     this.claim(session_id, keys ?? null)
+    // Terminal-owned cards close too: the tool running proves the keyboard answered, even when a
+    // phone tap already stored a decision that was waiting for the prompt to appear.
     const rows = this.db.query(
-      'select id from pending_perms where session_id = ? and decision is null and expired = 0',
+      'select id from pending_perms where session_id = ? and expired = 0 and (decision is null or terminal = 1)',
     ).all(session_id) as { id: string }[]
     const now = Date.now()
     for (const r of rows) {
@@ -1248,7 +1250,22 @@ export class Watcher {
   /// Relays a phone decision into the CLI's own approval prompt. Only presses while that prompt
   /// is still on screen: a terminal answer may have landed first, and a stray key would end up in
   /// the composer instead.
+  private terminalAnswers = new Set<string>()
+  // How long a phone answer waits for the agent to draw its approval prompt.
+  terminalPromptWaitMs = 10_000
+
   private async answerTerminal(m: Msg, requestId: string, session_id: string, decision: Decision) {
+    // A second tap while the first is still waiting for the prompt must not press twice.
+    if (this.terminalAnswers.has(requestId)) return
+    this.terminalAnswers.add(requestId)
+    try {
+      await this.answerTerminalOnce(m, requestId, session_id, decision)
+    } finally {
+      this.terminalAnswers.delete(requestId)
+    }
+  }
+
+  private async answerTerminalOnce(m: Msg, requestId: string, session_id: string, decision: Decision) {
     const expire = (error: string) => {
       this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ? and expired = 0', [Date.now(), requestId])
       this.emit('request_expired', session_id, { request_id: requestId })
@@ -1258,18 +1275,25 @@ export class Watcher {
       { keys: string | null; agent: string | null } | null
     const adapter = getAdapter(row?.agent)
     if (!row?.keys || !adapter) return expire('request expired')
-    // The hook has just returned, so give the CLI a moment to draw its prompt before deciding the
-    // terminal already answered (a screen without it means the question is gone).
+    // The launcher reports lines as screen cells; the adapters match plain text.
+    const lines = (snap: ScreenSnapshot) => snap.lines.map((l) =>
+      typeof l === 'string' ? l : (l as { text?: string }).text ?? '')
     const showing = (snap: ScreenSnapshot | null) =>
-      snap != null && (this.hasMenu(snap) || adapter.approvalVisible?.(snap) === true)
+      snap != null && (this.hasMenu(snap) || adapter.approvalVisible?.({ lines: lines(snap) }) === true)
+    // The hook has returned, but the agent may take several seconds to draw its prompt. Wait for
+    // it, and stop early if the terminal answered the question in the meantime (the card's row is
+    // expired by `answeredAtLaptop`).
+    const stillPending = () => (this.db.query('select expired from pending_perms where id = ?').get(requestId) as
+      { expired: number } | null)?.expired === 0
+    const deadline = Date.now() + this.terminalPromptWaitMs
     let snap = await this.screen(row.keys)
-    for (let i = 0; i < 10 && !showing(snap); i++) {
-      await Bun.sleep(80)
+    while (!showing(snap) && stillPending() && Date.now() < deadline) {
+      await Bun.sleep(250)
       snap = await this.screen(row.keys)
     }
     if (!snap || !showing(snap)) return expire('request expired')
     const action = decision.behavior === 'deny' ? 'deny' : 'approve'
-    const key = adapter.approvalKeyFromScreen?.(snap, action) ??
+    const key = adapter.approvalKeyFromScreen?.({ lines: lines(snap) }, action) ??
       (action === 'deny' ? adapter.approvalKeys?.deny : adapter.approvalKeys?.approve)
     if (!key) return expire('request expired')
     if (!(await this.type(session_id, [key]))) return expire('session ended')
