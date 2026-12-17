@@ -54,6 +54,17 @@ its `/hooks` view, in Codex Desktop via app settings. Older builds also need
 `codex_hooks = true` under `[features]` in `~/.codex/config.toml`. Remove
 user-level hooks with `perch codex uninstall` or `perch antigravity uninstall`.
 
+`perch update` refreshes hooks only for agents that already had them installed,
+and installs the Antigravity sidecar once for users who already had Antigravity
+hooks. Restart Antigravity after that so it launches the sidecar. If an update
+adds a new hook event, Codex Desktop asks you to trust the hooks again. A hook or
+sidecar you deliberately disabled is left disabled.
+
+Updates also stream checkpoints — downloading, installing, restarting, ready —
+so the phone's update card can show a progress bar. Checkpoints are transient
+and never enter the transcript; relay-mode phones need relay 0.4.5 or later,
+while direct-paired phones get them immediately.
+
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
 
