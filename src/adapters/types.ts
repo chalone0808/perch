@@ -26,6 +26,8 @@ export interface NormalizedHookPayload {
   agent: string
   agent_desktop: boolean
   source?: string
+  /// The agent's own turn id, when its hook payload supplies one. Never synthesized.
+  turn_id?: string
   text?: string
   tool_name?: string
   tool_input?: unknown

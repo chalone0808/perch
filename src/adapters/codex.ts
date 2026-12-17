@@ -181,6 +181,15 @@ export const codexAdapter: AgentAdapter = {
     const keys = env.PERCH_KEYS ?? null
     // When Codex Desktop fires user-level hooks (~/.codex/hooks.json), PERCH_KEYS is absent.
     const agent_desktop = env.PERCH_AGENT_DESKTOP === '1' || (env.PERCH_AGENT_DESKTOP !== '0' && !keys)
+    // Codex's temporary prediction fork has no persisted transcript. It is internal model work,
+    // never a user conversation; keep every lifecycle/tool/prompt/stop event out of Perch. Its
+    // prompt is also caught by the app-generated prompt filter if it reaches us.
+    if (agent_desktop && raw.transcript_path == null && raw.source === 'fork') return null
+    const turn_id = typeof raw.turn_id === 'string'
+      ? raw.turn_id
+      : typeof raw.turnId === 'string'
+        ? raw.turnId
+        : undefined
     const base = {
       session_id,
       cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
@@ -188,6 +197,7 @@ export const codexAdapter: AgentAdapter = {
       transcript: typeof raw.transcript_path === 'string' ? raw.transcript_path : null,
       agent: 'codex',
       agent_desktop,
+      ...(turn_id ? { turn_id } : {}),
     }
     switch (event) {
       case 'start':

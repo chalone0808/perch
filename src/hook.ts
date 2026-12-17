@@ -152,6 +152,7 @@ try {
         keys,
         transcript,
         source: payload.source,
+        turn_id: payload.turn_id,
         agent: payload.agent,
         agent_desktop: payload.agent_desktop,
         ...(payload.agent_desktop ? { anchor: processAnchor() } : {}),
@@ -159,12 +160,12 @@ try {
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'stop':
-      await call('/hook/stop', { session_id, cwd, text: payload.text ?? '', keys, transcript })
+      await call('/hook/stop', { session_id, cwd, text: payload.text ?? '', keys, transcript, turn_id: payload.turn_id })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'prompt':
       await call('/hook/prompt', {
-        session_id, cwd, text: payload.text ?? '', keys, transcript,
+        session_id, cwd, text: payload.text ?? '', keys, transcript, turn_id: payload.turn_id,
         agent: payload.agent, agent_desktop: payload.agent_desktop,
       })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))

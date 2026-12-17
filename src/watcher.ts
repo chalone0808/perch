@@ -23,6 +23,17 @@ import {
 } from './session-start'
 import { ensureProjectTrust } from './trust'
 import { acquireUpdateLock } from './update-lock'
+import {
+  CodexNativePredictionProvider,
+  type PredictionAvailability,
+  type PredictionProvider,
+  type PredictionProviderId,
+} from './codex-predictions'
+import {
+  IndependentPredictionProvider,
+  normalizePredictionContext,
+  type PredictionMessage,
+} from './independent-predictions'
 import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
@@ -455,6 +466,32 @@ export class Watcher {
   // A successful sync response without `relay_protocol` is an old relay too. Distinguish that
   // from "no response yet", where progress messages must still be queued for a possible new relay.
   relayHandshake = false
+  // Native composer predictions. The provider is installed at watcher boot; tests replace it.
+  // Availability is probed asynchronously and advertised on session_start so the phone only
+  // asks when this Codex build and this Perch client both support the feature.
+  predictionProvider: PredictionProvider | null = null
+  predictionStatus: PredictionAvailability = {
+    available: false,
+    reason: 'Native composer predictions have not been checked yet.',
+    generatesText: true,
+  }
+  // The independent provider is non-agentic: it sends bounded visible messages to a configured
+  // OpenAI-compatible endpoint. It is available even when the native Codex method is not.
+  independentPredictionProvider: PredictionProvider | null = null
+  independentPredictionStatus: PredictionAvailability = {
+    available: false,
+    reason: 'Independent composer predictions have not been checked yet.',
+    generatesText: true,
+  }
+  private predictionRequests = new Map<string, {
+    session: string
+    sourceTurn: string
+    provider: PredictionProviderId
+    expiresAt: number
+    timer: ReturnType<typeof setTimeout> | null
+    controller: AbortController
+    requesters: Map<string, { phone: string; requestId: string; expiresAt: number }>
+  }>()
   perms = new Map<string, { session: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
   // Does origin/main contain a commit this checkout does not? Only then is an update useful:
   // local commits on top are not a "new version", and a source install has no git to update from.
@@ -624,7 +661,7 @@ export class Watcher {
         seq integer primary key autoincrement, session_id text not null, text text not null,
         phone_msg_id text, created integer not null, consumed integer not null default 0);
       create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -670,6 +707,8 @@ export class Watcher {
     // Last capability advertised for this session, so installing a sidecar or a CLI can refresh
     // the phone without waiting for the desktop app to start a new conversation.
     if (!sessionCols.has('can_receive')) this.db.run('alter table sessions add column can_receive integer')
+    // The last COMPLETED Codex turn, from the Stop hook's own turn_id. Never inferred.
+    if (!sessionCols.has('last_turn_id')) this.db.run('alter table sessions add column last_turn_id text')
 
     const permCols = new Set(
       (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
@@ -774,8 +813,8 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop from sessions where ended = 0 and announced = 1 order by updated desc`)
-      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop, last_turn_id from sessions where ended = 0 and announced = 1 order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; last_turn_id: string | null }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
         cwd: s.cwd,
@@ -783,6 +822,7 @@ export class Watcher {
         agent: s.agent ?? 'claude',
         agent_desktop: s.agent_desktop === 1,
         ...this.capabilityBody(s.agent, s.agent_desktop === 1),
+        ...(s.last_turn_id ? { last_turn_id: s.last_turn_id } : {}),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
@@ -905,8 +945,8 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
@@ -923,14 +963,15 @@ export class Watcher {
     const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive)
-        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?)`,
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive],
+        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id)
+        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?)`,
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null],
     )
     if (announced) {
       this.emit('session_start', session_id, {
         cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
         ...capability,
+        ...(existing?.last_turn_id ? { last_turn_id: existing.last_turn_id } : {}),
       })
       this.refreshCommands(session_id, cwd, true)
     }
@@ -998,26 +1039,325 @@ export class Watcher {
     }
   }
 
-  private capabilityBody(agent: string | null, desktop: boolean): { can_receive_prompts: boolean; can_receive_reason?: string } {
+  private capabilityBody(agent: string | null, desktop: boolean): {
+    can_receive_prompts: boolean
+    can_receive_reason?: string
+    composer_predictions?: Record<string, unknown>
+  } {
     if (!desktop) return { can_receive_prompts: true }
     const status = this.desktopPromptStatus(agent)
-    return {
+    const body: {
+      can_receive_prompts: boolean
+      can_receive_reason?: string
+      composer_predictions?: Record<string, unknown>
+    } = {
       can_receive_prompts: status.available,
       ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
+    }
+    // Composer predictions are only meaningful for a Codex Desktop conversation. `supported`
+    // describes this laptop's control support; each provider says whether it can run here. The
+    // top-level legacy fields mirror native so an older phone still understands the message.
+    if ((agent ?? '').toLowerCase() === 'codex') {
+      const native = this.predictionStatus
+      const independent = this.independentPredictionStatus
+      body.composer_predictions = {
+        supported: true,
+        available: native.available,
+        provider: 'native',
+        generates_text: true,
+        ...(native.available || !native.reason ? {} : { reason: native.reason }),
+        providers: {
+          native: {
+            available: native.available,
+            generates_text: true,
+            ...(native.available || !native.reason ? {} : { reason: native.reason }),
+          },
+          independent: {
+            available: independent.available,
+            generates_text: true,
+            ...(independent.available || !independent.reason ? {} : { reason: independent.reason }),
+          },
+        },
+      }
+    }
+    return body
+  }
+
+  async probePrediction(): Promise<void> {
+    const provider = this.predictionProvider
+    if (!provider) {
+      this.setPredictionStatus({
+        available: false,
+        reason: 'Native composer predictions are not configured on this computer.',
+        generatesText: true,
+      })
+      return
+    }
+    let next: PredictionAvailability
+    try { next = await provider.availability() } catch (e) {
+      next = {
+        available: false,
+        reason: e instanceof Error ? e.message : String(e),
+        generatesText: true,
+      }
+    }
+    this.setPredictionStatus(next)
+  }
+
+  async probeIndependentPrediction(): Promise<void> {
+    const provider = this.independentPredictionProvider
+    if (!provider) {
+      this.setIndependentPredictionStatus({
+        available: false,
+        reason: 'Independent composer predictions are not configured on this computer.',
+        generatesText: true,
+      })
+      return
+    }
+    let next: PredictionAvailability
+    try { next = await provider.availability() } catch (e) {
+      next = {
+        available: false,
+        reason: e instanceof Error ? e.message : String(e),
+        generatesText: true,
+      }
+    }
+    this.setIndependentPredictionStatus(next)
+  }
+
+  private setIndependentPredictionStatus(next: PredictionAvailability) {
+    const changed = next.available !== this.independentPredictionStatus.available ||
+      (next.reason ?? '') !== (this.independentPredictionStatus.reason ?? '')
+    this.independentPredictionStatus = next
+    if (changed) this.refreshPredictionCapabilities()
+  }
+
+  private setPredictionStatus(next: PredictionAvailability) {
+    const changed = next.available !== this.predictionStatus.available ||
+      (next.reason ?? '') !== (this.predictionStatus.reason ?? '')
+    this.predictionStatus = next
+    if (changed) this.refreshPredictionCapabilities()
+  }
+
+  /// Re-advertises Codex Desktop sessions when prediction availability changes. `can_receive`
+  /// did not change, so `refreshCapabilities` would skip these rows.
+  private refreshPredictionCapabilities() {
+    const rows = this.db.query(
+      `select id, cwd, agent, last_turn_id from sessions
+        where ended = 0 and announced = 1 and agent_desktop = 1 and lower(agent) = 'codex'`,
+    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null }[]
+    for (const r of rows) {
+      this.emit('session_start', r.id, {
+        cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'codex',
+        agent_desktop: true,
+        ...this.capabilityBody(r.agent, true),
+        ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
+      })
+    }
+  }
+
+  private predictionKey(session: string, sourceTurn: string, provider: PredictionProviderId): string {
+    return `${session}\0${sourceTurn}\0${provider}`
+  }
+
+  private emitPredictionReply(
+    session: string,
+    phone: string,
+    requestId: string,
+    sourceTurn: string,
+    provider: string,
+    expiresAt: number,
+    status: string,
+    extra: { text?: string | null; reason?: string } = {},
+  ) {
+    const m = this.message('composer_prediction', session || null, {
+      ref: requestId,
+      request_id: requestId,
+      source_turn_id: sourceTurn,
+      provider,
+      status,
+      expires_at: expiresAt,
+      ...(extra.text !== undefined ? { text: extra.text } : {}),
+      ...(extra.reason ? { error: extra.reason } : {}),
+    }, false, [phone])
+    this.storeMessage(m)
+    // A suggestion is short-lived. If the phone is not reachable before the deadline, drop the
+    // plaintext row instead of retaining it in the outbox indefinitely. The relay row, if any,
+    // holds only the phone's encrypted copy and is ignored without a matching waiter.
+    const timer = setTimeout(() => this.db.run('delete from outbox where id = ?', [m.id]), 60_000)
+    ;(timer as { unref?: () => void }).unref?.()
+  }
+
+  /// Resolves one coalesced prediction and sends each requester its own request id. The phone
+  /// binds replies to the pairing that asked; a different phone cannot open this body.
+  private finishPrediction(key: string, status: string, extra: { text?: string | null; reason?: string } = {}) {
+    const req = this.predictionRequests.get(key)
+    if (!req) return
+    this.predictionRequests.delete(key)
+    if (req.timer) clearTimeout(req.timer)
+    try { req.controller.abort() } catch {}
+    let finalStatus = status
+    let finalExtra = extra
+    if (status === 'completed') {
+      // Recheck freshness after generation: a new prompt or a newer Stop may have superseded
+      // this source turn while the model was working. The phone revalidates too, but never send
+      // a completed suggestion for a turn the laptop already knows is stale.
+      const fresh = this.db.query('select ended, last_turn_id from sessions where id = ?')
+        .get(req.session) as { ended: number; last_turn_id: string | null } | null
+      if (!fresh || fresh.ended || fresh.last_turn_id !== req.sourceTurn) {
+        finalStatus = 'cancelled'
+        finalExtra = { reason: 'That turn is no longer current.' }
+      }
+    }
+    for (const [, requester] of req.requesters) {
+      this.emitPredictionReply(req.session, requester.phone, requester.requestId,
+        req.sourceTurn, req.provider, req.expiresAt, finalStatus, finalExtra)
+    }
+  }
+
+  private cancelPredictionsForSession(session: string, reason: string) {
+    for (const [key, req] of [...this.predictionRequests]) {
+      if (req.session === session) this.finishPrediction(key, 'cancelled', { reason })
+    }
+  }
+
+  /// Phone → laptop: ask for a composer suggestion for one completed Codex turn. Everything is
+  /// revalidated here; the phone's eligibility checks are not trusted, and the request is bound to
+  /// the authenticated pairing that sent it.
+  private handlePredictionRequest(m: Msg, from: string | undefined) {
+    if (!from || !this.phones()?.some((p) => p.pubkey === from)) return
+    const body = m.body ?? {}
+    const session = m.session_id ?? ''
+    const requestId = typeof body.request_id === 'string' ? body.request_id : m.id
+    const sourceTurn = typeof body.source_turn_id === 'string' ? body.source_turn_id : ''
+    const requestedProvider = typeof body.provider === 'string' ? body.provider : ''
+    const provider: PredictionProviderId | null =
+      requestedProvider === 'native' || requestedProvider === 'independent' ? requestedProvider : null
+    const now = Date.now()
+    const requestedExpiry = Number(body.expires_at)
+    const expiresAt = Math.min(
+      Number.isFinite(requestedExpiry) && requestedExpiry > now ? requestedExpiry : now + 8_000,
+      now + 15_000,
+    )
+    const reply = (status: string, extra: { text?: string | null; reason?: string } = {}) =>
+      this.emitPredictionReply(session, from, requestId, sourceTurn, provider ?? 'native', expiresAt, status, extra)
+    if (!provider) return reply('unavailable', { reason: 'This prediction provider is not supported.' })
+    if (body.opt_in !== true) return reply('unavailable', { reason: 'Composer predictions are off.' })
+    if (!session) return reply('unavailable', { reason: 'No conversation was specified.' })
+    if (now >= expiresAt) return reply('expired')
+    const row = this.db.query(
+      'select agent, agent_desktop, ended, announced, can_receive, last_turn_id from sessions where id = ?',
+    ).get(session) as {
+      agent: string | null; agent_desktop: number; ended: number; announced: number
+      can_receive: number | null; last_turn_id: string | null
+    } | null
+    if (!row || (row.agent ?? '').toLowerCase() !== 'codex' || row.agent_desktop !== 1 || row.announced !== 1) {
+      return reply('unavailable', { reason: 'Composer predictions are available only for an open Codex Desktop conversation.' })
+    }
+    if (row.ended) return reply('unavailable', { reason: 'This conversation has ended.' })
+    if (row.can_receive !== 1) {
+      return reply('unavailable', { reason: 'This conversation cannot receive prompts right now.' })
+    }
+    if (!sourceTurn || row.last_turn_id !== sourceTurn) {
+      return reply('unavailable', { reason: 'That turn is no longer the latest completed turn.' })
+    }
+    if (this.active.has(session)) return reply('unavailable', { reason: 'A turn is already active.' })
+    if (this.db.query(
+      `select 1 from inbox where session_id = ? and state in ('queued', 'submitting') limit 1`,
+    ).get(session)) {
+      return reply('unavailable', { reason: 'A new message is waiting.' })
+    }
+    const status = provider === 'native' ? this.predictionStatus : this.independentPredictionStatus
+    const providerObj = provider === 'native' ? this.predictionProvider : this.independentPredictionProvider
+    if (!status.available) {
+      return reply('unavailable', { reason: status.reason ?? 'This prediction provider is unavailable.' })
+    }
+    if (!providerObj) return reply('unavailable', { reason: 'This prediction provider is not configured on this computer.' })
+    // Independent generation needs the phone's bounded recent transcript. Native identities the
+    // thread directly; the watcher never sends context to it.
+    let context: PredictionMessage[] | undefined
+    if (provider === 'independent') {
+      const normalized = normalizePredictionContext(body.context)
+      if (!normalized) {
+        return reply('failed', { reason: 'The recent conversation could not be used for an independent prediction.' })
+      }
+      context = normalized
+    }
+
+    const key = this.predictionKey(session, sourceTurn, provider)
+    let req = this.predictionRequests.get(key)
+    if (!req) {
+      req = {
+        session, sourceTurn, provider, expiresAt, timer: null,
+        controller: new AbortController(), requesters: new Map(),
+      }
+      this.predictionRequests.set(key, req)
+      req.timer = setTimeout(() => this.finishPrediction(key, 'expired'), Math.max(0, expiresAt - now))
+      void providerObj.request({
+        sessionId: session,
+        sourceTurnId: sourceTurn,
+        deadline: expiresAt,
+        signal: req.controller.signal,
+        ...(context ? { context } : {}),
+      }).then((result) => {
+        if (result.status === 'completed') this.finishPrediction(key, 'completed', { text: result.text ?? null })
+        else if (result.status === 'failed') this.finishPrediction(key, 'failed', { reason: result.reason })
+        else if (result.status === 'unavailable') {
+          if (provider === 'independent') {
+            // A rejected key or a misconfigured endpoint is a setup problem; surface it in the
+            // capability until the periodic config probe re-evaluates it.
+            this.setIndependentPredictionStatus({
+              available: false,
+              reason: result.reason ?? 'Independent predictions are unavailable.',
+              generatesText: true,
+            })
+          }
+          this.finishPrediction(key, 'unavailable', { reason: result.reason })
+        } else if (result.status === 'cancelled') this.finishPrediction(key, 'cancelled', { reason: result.reason })
+        else this.finishPrediction(key, 'expired', { reason: result.reason })
+      }).catch((e) => {
+        this.finishPrediction(key, 'failed', { reason: e instanceof Error ? e.message : String(e) })
+      })
+    } else if (expiresAt > req.expiresAt) {
+      req.expiresAt = expiresAt
+      if (req.timer) clearTimeout(req.timer)
+      req.timer = setTimeout(() => this.finishPrediction(key, 'expired'), Math.max(0, expiresAt - Date.now()))
+    }
+    req.requesters.set(`${from}\0${requestId}`, { phone: from, requestId, expiresAt })
+  }
+
+  private handlePredictionCancel(m: Msg, from: string | undefined) {
+    if (!from) return
+    const body = m.body ?? {}
+    const requestId = typeof body.request_id === 'string'
+      ? body.request_id
+      : typeof body.ref === 'string' ? body.ref : ''
+    if (!requestId) return
+    const session = m.session_id ?? ''
+    const sourceTurn = typeof body.source_turn_id === 'string' ? body.source_turn_id : ''
+    for (const [key, req] of [...this.predictionRequests]) {
+      if (session && req.session !== session) continue
+      if (sourceTurn && req.sourceTurn !== sourceTurn) continue
+      const requesterKey = `${from}\0${requestId}`
+      if (!req.requesters.has(requesterKey)) continue
+      req.requesters.delete(requesterKey)
+      if (!req.requesters.size) this.finishPrediction(key, 'cancelled', { reason: 'Prediction cancelled.' })
+      return
     }
   }
 
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
   /// by an app's own model requests stay invisible until then.
   announce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, announced from sessions where id = ?')
-      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number } | null
+    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id from sessions where id = ?')
+      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null } | null
     if (!row || row.announced === 1) return
     const capability = this.capabilityBody(row.agent, row.agent_desktop === 1)
     this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [capability.can_receive_prompts ? 1 : 0, session_id])
     this.emit('session_start', session_id, {
       cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude', agent_desktop: row.agent_desktop === 1,
       ...capability,
+      ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
     })
     this.refreshCommands(session_id, row.cwd, true)
   }
@@ -1027,9 +1367,9 @@ export class Watcher {
   /// because `session_start` is the only message that carries capabilities.
   refreshCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, can_receive from sessions
+      `select id, cwd, agent, can_receive, last_turn_id from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null }[]
     for (const r of rows) {
       const capability = this.capabilityBody(r.agent, true)
       const canReceive = capability.can_receive_prompts ? 1 : 0
@@ -1038,6 +1378,7 @@ export class Watcher {
       this.emit('session_start', r.id, {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'claude',
         agent_desktop: true, ...capability,
+        ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
       })
       // A sidecar that just became healthy must not leave prompts queued until an unrelated
       // presence or hook event. The worker itself re-checks the gate and health.
@@ -1244,7 +1585,7 @@ export class Watcher {
   // A prompt submitted in the terminal (UserPromptSubmit hook).
   userPrompt({ session_id, cwd, text, keys, transcript, agent, agent_desktop }: {
     session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null
-    agent?: string; agent_desktop?: boolean
+    agent?: string; agent_desktop?: boolean; turn_id?: string
   }) {
     if (isAppGeneratedPrompt(text)) {
       // The app's own model request — never a session, a bubble, or a turn. Remember it so its
@@ -1254,6 +1595,10 @@ export class Watcher {
       this.generatedTurns.set(session_id, now)
       return
     }
+    // A new user turn supersedes the last completed turn. Composer predictions for the old turn
+    // must not be shown or answered after this point.
+    this.db.run('update sessions set last_turn_id = null where id = ?', [session_id])
+    this.cancelPredictionsForSession(session_id, 'A new turn started.')
     this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
     this.announce(session_id)
     this.claim(session_id, keys ?? null)
@@ -1330,7 +1675,9 @@ export class Watcher {
     this.emit('activity', session_id, { cwd, ...toolSummary(tool_name, tool_input) })
   }
 
-  stop({ session_id, cwd, text, keys, transcript }: { session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null }) {
+  stop({ session_id, cwd, text, keys, transcript, turn_id }: {
+    session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null; turn_id?: string
+  }) {
     this.claim(session_id, keys ?? null)
     const generated = this.generatedTurns.delete(session_id)
     if (generated) {
@@ -1350,15 +1697,24 @@ export class Watcher {
         if (!got && text) {
           const r = this.read.get(session_id)
           if (r) { r.sent.push(text); if (r.sent.length > 10) r.sent.shift() }
-          this.emit('agent_reply', session_id, { cwd, text }, this.away)
+          this.emit('agent_reply', session_id, { cwd, text, ...(turn_id ? { turn_id } : {}) }, this.away)
         }
       } else {
         this.texts(session_id, transcript, text)
-        this.emit('agent_reply', session_id, { cwd, text }, this.away)
+        this.emit('agent_reply', session_id, { cwd, text, ...(turn_id ? { turn_id } : {}) }, this.away)
       }
       this.refreshCommands(session_id, cwd)
     }
-    this.db.run('update sessions set cwd = ?, updated = ? where id = ?', [cwd, new Date().toISOString(), session_id])
+    // Only a real turn's Stop may become the source turn. Without its own turn id the session has
+    // no trustworthy completed turn, and an app-generated request's fork must never become one.
+    this.cancelPredictionsForSession(session_id, 'The turn completed.')
+    if (generated) {
+      this.db.run('update sessions set cwd = ?, updated = ? where id = ?',
+        [cwd, new Date().toISOString(), session_id])
+    } else {
+      this.db.run('update sessions set cwd = ?, updated = ?, last_turn_id = ? where id = ?',
+        [cwd, new Date().toISOString(), turn_id || null, session_id])
+    }
     this.turnPrompt.delete(session_id)
     this.setActive(session_id, false)
     this.blocked.delete(session_id) // turn over: no dialog can be open
@@ -1778,7 +2134,7 @@ export class Watcher {
 
   // ---- called for every message from the phone (via server sync, or `perch send`) ----
 
-  receive(m: Msg) {
+  receive(m: Msg, from?: string) {
     const fresh = this.db.run('insert or ignore into inbox values (?, ?, ?, ?, ?)', [
       m.id, m.session_id ?? null, m.type, JSON.stringify(m.body), 'done',
     ]).changes
@@ -1857,6 +2213,10 @@ export class Watcher {
           this.emit('command_result', s, { ref: m.id, ok })
         })
       }
+      case 'prediction_request':
+        return this.handlePredictionRequest(m, from)
+      case 'prediction_cancel':
+        return this.handlePredictionCancel(m, from)
       case 'presence':
         this.away = !!m.body.away
         this.set('away', this.away ? '1' : '0')
@@ -2623,8 +2983,8 @@ export class Watcher {
         this.set('phones', JSON.stringify(now))
         for (const p of added) this.snapshotTo(p.pubkey)
         for (const m of inbox) {
-          const opened = keys.openMessage('down', m, now.map((p) => p.pubkey))
-          if (opened) this.receive(opened)
+          const opened = keys.openMessageFrom('down', m, now.map((p) => p.pubkey))
+          if (opened) this.receive(opened, opened.from)
           else console.error(new Date().toISOString(), `dropped ${m.type} ${m.id}: not encrypted by a paired phone (update the app?)`)
         }
         this.set('cursor', String(cursor))
@@ -2676,6 +3036,7 @@ export type DirectInfo = { port: number; addrs: DirectAddr[] }
 const DIRECT_TYPES = new Set([
   'prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys',
   'start_session', 'end_session', 'get_start_config', 'set_start_config',
+  'prediction_request', 'prediction_cancel',
 ])
 
 /// Private IPv4 addresses a phone can reach directly. Loopback, link-local and public addresses
@@ -2988,9 +3349,9 @@ export function directHandler(
         if (m.machine_id !== w.machineId && m.machine_id !== w.directId) continue
       } else if (m.machine !== opts.machine) continue
       if (m.session_id != null && typeof m.session_id !== 'string') continue
-      const opened = opts.keys.openMessage('down', m, phoneKeys)
+      const opened = opts.keys.openMessageFrom('down', m, phoneKeys)
       if (!opened) continue
-      try { w.receive(opened) } catch { continue }
+      try { w.receive(opened, opened.from) } catch { continue }
       acked.push(m.id)
     }
 
@@ -3360,6 +3721,16 @@ if (launchedAsWatcher) {
   setInterval(() => void w.checkForUpdate(), 6 * 3600_000)
   w.recoverPermissions()
   setInterval(() => w.expireStalePermissions(), 5_000)
+  // Composer predictions are opt-in on the phone. Availability is probed once at boot and then
+  // refreshed so a Codex update that adds the runtime method is picked up without a restart.
+  w.predictionProvider = new CodexNativePredictionProvider({ homeDir: w.home, env: w.env })
+  w.independentPredictionProvider = new IndependentPredictionProvider({ env: w.env })
+  void w.probePrediction()
+  void w.probeIndependentPrediction()
+  setInterval(() => void w.probePrediction(), 60_000)
+  // Configuration is read from the environment; re-check so an updated watcher/restart setup is
+  // reflected without waiting for a new hook.
+  setInterval(() => void w.probeIndependentPrediction(), 60_000)
   // A launcher can exit without a SessionEnd hook; notice dead sockets and idle desktop sessions.
   // The same pass picks up a newly installed sidecar or Codex CLI for already-announced chats.
   setInterval(() => { w.reconcile(); w.refreshCapabilities() }, 60_000)
@@ -3369,6 +3740,8 @@ if (launchedAsWatcher) {
 
   const shutdown = () => {
     try { w.directService?.stop() } catch {}
+    try { w.predictionProvider?.close?.() } catch {}
+    try { w.independentPredictionProvider?.close?.() } catch {}
     process.exit(0)
   }
   process.on('SIGINT', shutdown)

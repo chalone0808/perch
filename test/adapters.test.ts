@@ -206,6 +206,47 @@ describe('codex adapter', () => {
       env: { PERCH_AGENT_DESKTOP: '0' },
     })?.defaultOutput).toEqual({})
   })
+
+  test('preserves the turn id and drops an internal prediction fork', () => {
+    const start = codexAdapter.normalizeHook({
+      event: 'start',
+      raw: { session_id: 'cx-1', cwd: '/proj', source: 'startup', turn_id: 'turn-1' },
+      env: { PERCH_AGENT_DESKTOP: '1' },
+    })
+    expect(start?.payload.turn_id).toBe('turn-1')
+
+    const stop = codexAdapter.normalizeHook({
+      event: 'stop',
+      raw: { thread_id: 'cx-1', cwd: '/proj', turnId: 'turn-2', last_assistant_message: 'done' },
+      env: { PERCH_AGENT_DESKTOP: '1' },
+    })
+    expect(stop?.payload.turn_id).toBe('turn-2')
+
+    // The temporary fork has no persisted transcript and must never surface as a chat or turn.
+    expect(codexAdapter.normalizeHook({
+      event: 'start',
+      raw: { session_id: 'fork-1', cwd: '/proj', source: 'fork', transcript_path: null },
+      env: { PERCH_AGENT_DESKTOP: '1' },
+    })).toBeNull()
+    expect(codexAdapter.normalizeHook({
+      event: 'stop',
+      raw: { session_id: 'fork-1', cwd: '/proj', source: 'fork', transcript_path: null, turn_id: 'fork-turn' },
+      env: {},
+    })).toBeNull()
+    // Tool/approval hooks from a temporary prediction fork must not reach attention or activity.
+    expect(codexAdapter.normalizeHook({
+      event: 'tool',
+      raw: { session_id: 'fork-1', cwd: '/proj', source: 'fork', transcript_path: null, tool_name: 'Bash', tool_input: {} },
+      env: { PERCH_AGENT_DESKTOP: '1' },
+    })).toBeNull()
+    // Its prompt is still filtered by the existing app-generated-prompt path, but a CLI fork-like
+    // source is not dropped solely because it lacks a transcript.
+    expect(codexAdapter.normalizeHook({
+      event: 'start',
+      raw: { session_id: 'cli-1', cwd: '/proj', source: 'fork', transcript_path: null },
+      env: { PERCH_KEYS: '/tmp/k.sock', PERCH_AGENT_DESKTOP: '0' },
+    })?.perchEvent).toBe('start')
+  })
 })
 
 describe('codex hooks feature hint', () => {
