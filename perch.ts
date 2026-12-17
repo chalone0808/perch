@@ -300,12 +300,19 @@ function configCommand(cmdArgs: string[]) {
 async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
   const sub = cmdArgs[0]
   if (sub === 'uninstall') {
-    if (!adapter.uninstallHooks) {
+    if (!adapter.uninstallHooks && !adapter.uninstallSidecar) {
       console.error(`${adapter.displayName} uses per-session hooks; nothing to uninstall`)
       process.exit(1)
     }
-    const res = adapter.uninstallHooks({ homeDir: homedir(), perchHome: HOME })
-    console.log(res.removed ? `removed Perch hooks from ${res.configPath}` : `no Perch hooks found in ${res.configPath}`)
+    if (adapter.uninstallHooks) {
+      const res = adapter.uninstallHooks({ homeDir: homedir(), perchHome: HOME })
+      console.log(res.removed ? `removed Perch hooks from ${res.configPath}` : `no Perch hooks found in ${res.configPath}`)
+    }
+    if (adapter.uninstallSidecar) {
+      const res = adapter.uninstallSidecar({ homeDir: homedir(), perchHome: HOME })
+      console.log(res.removed ? `removed the Perch sidecar from ${res.path}` : `no Perch sidecar found in ${res.path}`)
+      if (res.removed) console.log('Restart Antigravity to stop the running sidecar.')
+    }
     return
   }
   if (!adapter.supportsPty || sub === 'install') {
@@ -318,27 +325,40 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
       process.exit(1)
     }
     let res: { configPath: string; changed: boolean }
+    const installOpts = {
+      homeDir: homedir(),
+      perchHome: HOME,
+      bunPath: process.execPath,
+      hookScriptPath,
+      permissionTimeout,
+    }
     try {
-      res = adapter.installHooks({
-        homeDir: homedir(),
-        perchHome: HOME,
-        bunPath: process.execPath,
-        hookScriptPath,
-        permissionTimeout,
-      })
+      res = adapter.installHooks(installOpts)
     } catch (e) {
       console.error(`${adapter.displayName} hooks not installed: ${e instanceof Error ? e.message : String(e)}`)
       process.exit(1)
     }
     if (!(await ensureWatcher())) process.exit(1)
     console.log(`${res.changed ? 'installed' : 'verified'} ${adapter.displayName} hooks in ${res.configPath}`)
+    if (adapter.installSidecar) {
+      try {
+        const side = adapter.installSidecar(installOpts)
+        console.log(`${side.changed ? 'installed' : 'verified'} the Perch sidecar in ${side.path}`)
+        if (adapter.id === 'antigravity') {
+          console.log('Restart Antigravity to start the Perch sidecar; until then phone messages to its chats are refused.')
+        }
+      } catch (e) {
+        console.error(`${adapter.displayName} sidecar not installed: ${e instanceof Error ? e.message : String(e)}`)
+        process.exit(1)
+      }
+    }
     if (adapter.id === 'codex') {
       console.log('Trust the Perch hooks the first time: Codex CLI shows them in /hooks, Codex Desktop in app settings.')
       const hint = codexHooksHint(homedir())
       if (hint) console.error(hint)
     }
     if (adapter.isDesktop) {
-      console.log('desktop sessions report approvals and status/messages (no PTY for typed prompts)')
+      console.log('desktop sessions report approvals and messages; phone prompts use the app\'s own interface when it supports one')
     }
     return
   }

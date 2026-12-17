@@ -88,6 +88,20 @@ export interface LaunchSpec {
   env: Record<string, string | undefined>
 }
 
+export interface DesktopPromptOptions {
+  /// The conversation id the hooks reported (`session_id` / `conversationId`).
+  sessionId: string
+  text: string
+  cwd?: string
+  homeDir: string
+  perchHome: string
+}
+
+export interface DesktopPromptResult {
+  ok: boolean
+  error?: string
+}
+
 export interface AgentAdapter {
   /** Wire agent id sent on `session_start` (`claude`, `codex`, `agy`, `antigravity`, ...). */
   readonly id: string
@@ -157,6 +171,25 @@ export interface AgentAdapter {
 
   /** Remove only Perch's hook entries from the agent's config file. */
   uninstallHooks?(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean }
+
+  /** Install runtime support that hooks alone cannot provide (for example a sidecar). */
+  installSidecar?(opts: InstallHooksOptions): { path: string; changed: boolean }
+
+  /** Remove the runtime support installed by `installSidecar`. */
+  uninstallSidecar?(opts: { homeDir: string; perchHome: string }): { path: string; removed: boolean }
+
+  /**
+   * Whether this desktop agent can accept a phone prompt through its native interface right now
+   * (for example the Antigravity sidecar is installed). Adapters without `sendDesktopPrompt`
+   * ignore this.
+   */
+  desktopPromptAvailable?(opts: { homeDir: string; perchHome: string }): boolean
+
+  /**
+   * Deliver a phone prompt into an existing desktop conversation. Success means the agent's own
+   * queue accepted it; the agent may consume it later, and its prompt hook confirms consumption.
+   */
+  sendDesktopPrompt?(opts: DesktopPromptOptions): Promise<DesktopPromptResult>
 
   /** Build the binary, arguments, and environment for PTY launch (CLI adapters only). */
   buildLaunchSpec?(opts: LaunchSpecOptions): LaunchSpec

@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { shellQuote } from './types'
 import type {
@@ -51,6 +53,88 @@ function readJsonFile(path: string): Record<string, any> {
     throw new Error(`refusing to overwrite non-object hooks file: ${path}`)
   }
   return parsed
+}
+
+// `codex queue` was added after the oldest bundled CLIs; probe once instead of assuming that any
+// `codex` on PATH can queue. The result is cached so capability checks stay cheap.
+const queueBinCache = new Map<string, { bin: string | null; at: number }>()
+
+function supportsQueue(bin: string): boolean {
+  if (!existsSync(bin)) return false
+  try {
+    const p = spawnSync(bin, ['queue', '--help'], { encoding: 'utf8', timeout: 5_000 })
+    return p.status === 0 && /--thread/.test(`${p.stdout}${p.stderr}`)
+  } catch {
+    return false
+  }
+}
+
+/// Finds a Codex CLI that can queue a message into an existing thread. Desktop builds bundle their
+/// own CLI under the app, which is often the only copy on a machine, so PATH alone is not enough.
+export function resolveCodexQueueBin(env: Record<string, string | undefined> = process.env): string | null {
+  const key = `${env.PERCH_CODEX_BIN ?? ''}\0${env.PATH ?? ''}`
+  const cached = queueBinCache.get(key)
+  if (cached && Date.now() - cached.at < 60_000) return cached.bin
+  const explicit = env.PERCH_CODEX_BIN?.trim()
+  const candidates = explicit
+    ? [explicit]
+    : [
+        ...(env.PATH ?? '').split(':').filter(Boolean),
+        join(homedir(), '.local', 'bin'),
+        join(homedir(), '.bun', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        join(homedir(), 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex-cli', 'bin'),
+        '/Applications/Codex.app/Contents/Resources/codex-cli/bin',
+        // Newer desktop builds ship as ChatGPT.app with the same bundled CLI layout.
+        join(homedir(), 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin'),
+        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin',
+      ].map((dir) => join(dir, 'codex'))
+  const bin = [...new Set(candidates)].find(supportsQueue) ?? null
+  queueBinCache.set(key, { bin, at: Date.now() })
+  return bin
+}
+
+/// Tests install fake binaries under different names; forget what was probed before.
+export function resetCodexQueueCache(): void {
+  queueBinCache.clear()
+}
+
+const clipError = (text: string) => text.replace(/\s+/g, ' ').replace(/^error:\s*/i, '').trim().slice(0, 300)
+
+async function queueCodexPrompt(sessionId: string, text: string): Promise<{ ok: boolean; error?: string }> {
+  // Conversation ids are UUIDs; never let one be parsed as a flag.
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(sessionId)) {
+    return { ok: false, error: 'This conversation has an invalid id.' }
+  }
+  const bin = resolveCodexQueueBin()
+  if (!bin) {
+    return {
+      ok: false,
+      error: 'Codex CLI with queue support was not found. Install or update Codex, or set PERCH_CODEX_BIN.',
+    }
+  }
+  // Equals forms keep a message that starts with `-` from being parsed as another flag. The
+  // argument array means no shell is involved, so multiline and Unicode text arrive untouched.
+  const spawnQueue = () => Bun.spawn([bin, 'queue', `--thread=${sessionId}`, `--message=${text}`], {
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: process.env,
+  })
+  let proc: ReturnType<typeof spawnQueue>
+  try {
+    proc = spawnQueue()
+  } catch (e) {
+    return { ok: false, error: `Could not run Codex: ${e instanceof Error ? e.message : String(e)}` }
+  }
+  const timer = setTimeout(() => { try { proc.kill() } catch {} }, 30_000)
+  const code = await proc.exited
+  clearTimeout(timer)
+  if (code === 0) return { ok: true }
+  const [stderr, stdout] = await Promise.all([
+    new Response(proc.stderr).text(),
+    new Response(proc.stdout).text(),
+  ])
+  const detail = clipError(stderr || stdout)
+  return { ok: false, error: detail || `Codex could not queue the message (exit ${code}).` }
 }
 
 export const codexAdapter: AgentAdapter = {
@@ -131,6 +215,12 @@ export const codexAdapter: AgentAdapter = {
         return null
     }
   },
+
+  // Codex Desktop shares its persistent message queue with the CLI. `codex queue` writes a user
+  // turn into the existing thread; the desktop app polls the queue and fires the normal
+  // UserPromptSubmit/Stop hooks when it consumes it.
+  desktopPromptAvailable: () => resolveCodexQueueBin() != null,
+  sendDesktopPrompt: ({ sessionId, text }) => queueCodexPrompt(sessionId, text),
 
   formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
     if (!decision?.behavior) return null

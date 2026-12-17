@@ -5,7 +5,7 @@ import type { AgentAdapter } from './types'
 
 export * from './types'
 export { claudeAdapter } from './claude'
-export { codexAdapter, codexHooksHint, codexHooksPath } from './codex'
+export { codexAdapter, codexHooksHint, codexHooksPath, resolveCodexQueueBin, resetCodexQueueCache } from './codex'
 export { agyAdapter, antigravityAdapter, antigravityHooksPath } from './antigravity'
 
 export const ADAPTERS: readonly AgentAdapter[] = [

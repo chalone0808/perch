@@ -1,5 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import {
+  antigravitySidecarInstalled,
+  installAntigravitySidecar,
+  sendAntigravityPrompt,
+  uninstallAntigravitySidecar,
+} from '../antigravity-sidecar'
 import { shellQuote } from './types'
 import type {
   AgentAdapter,
@@ -217,6 +223,13 @@ export const antigravityAdapter: AgentAdapter = {
   buildHookConfig: (opts) => ({ [HOOK_KEY]: buildAntigravityHookEntry(opts) }),
   installHooks: installAntigravityHooks,
   uninstallHooks: uninstallAntigravityHooks,
+  // `agentapi send-message --as-user` is only allowed inside an Antigravity sidecar, so prompts
+  // go through the bridge that `perch antigravity install` registers with the app.
+  installSidecar: (opts) => installAntigravitySidecar(opts),
+  uninstallSidecar: (opts) => uninstallAntigravitySidecar(opts),
+  desktopPromptAvailable: ({ homeDir }) => antigravitySidecarInstalled(homeDir),
+  sendDesktopPrompt: ({ sessionId, text, homeDir }) =>
+    sendAntigravityPrompt({ conversationId: sessionId, text, homeDir }),
 }
 
 /** Antigravity CLI (`agy`, PTY-backed, shares ~/.gemini/config/hooks.json). */
