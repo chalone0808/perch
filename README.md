@@ -26,15 +26,30 @@ The client needs [Bun](https://bun.sh) and the agent you want to use on `PATH`
 | Codex CLI | `perch codex [args]` | merged into `~/.codex/hooks.json` |
 | Codex Desktop | `perch codex install` | user-level `~/.codex/hooks.json` |
 | Antigravity CLI (`agy`) | `perch agy [args]` | merged into `~/.gemini/config/hooks.json` |
-| Antigravity IDE | `perch antigravity install` | user-level `~/.gemini/config/hooks.json` |
+| Antigravity IDE | `perch antigravity install` | user-level `~/.gemini/config/hooks.json` + Perch sidecar |
 
 CLI agents run in a Perch PTY so the phone can type messages and drive terminal
-menus. Desktop agents have no PTY: sessions, activity, and approvals appear on
-the phone, but typed prompts are rejected. Codex requires you to trust the hook
-commands the first time: in Codex CLI via its `/hooks` view, in Codex Desktop via
-app settings. Older builds also need `codex_hooks = true` under `[features]` in
-`~/.codex/config.toml`. Remove user-level hooks with `perch codex uninstall` or
-`perch antigravity uninstall`.
+menus. Desktop agents have no PTY, but their existing conversations accept phone
+messages through the app's own interface:
+
+- **Codex Desktop** uses `codex queue --thread <id> --message <text>`. The desktop
+  app polls that persistent queue and runs the prompt in the same conversation,
+  with its normal `UserPromptSubmit` and `Stop` hooks. Perch finds the CLI either
+  on `PATH` or inside `Codex.app`; set `PERCH_CODEX_BIN` to use another copy.
+- **Antigravity IDE** only allows `agentapi send-message --as-user` inside a
+  sidecar, so `perch antigravity install` registers a small Perch sidecar under
+  `~/.gemini/config/sidecars/perch/`. Restart Antigravity after installing so it
+  launches the sidecar. Remove it with `perch antigravity uninstall`.
+
+A queued message is reported **Delivered** when the app's queue accepts it;
+consumption may follow a few seconds later (Codex polls about every ten
+seconds), and the turn then appears on the phone as usual. Sessions the adapter
+cannot reach stay read-only and show a notice instead of a composer.
+
+Codex requires you to trust the hook commands the first time: in Codex CLI via
+its `/hooks` view, in Codex Desktop via app settings. Older builds also need
+`codex_hooks = true` under `[features]` in `~/.codex/config.toml`. Remove
+user-level hooks with `perch codex uninstall` or `perch antigravity uninstall`.
 
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
@@ -127,7 +142,7 @@ twice, because Esc at an empty prompt reopens `/rewind`.
 perch claude [args]                  # launch Claude Code with phone hooks
 perch codex [args|install|uninstall] # launch Codex CLI, or install/remove user hooks (also Codex Desktop)
 perch agy [args|install|uninstall]   # launch Antigravity CLI, or install/remove its hooks
-perch antigravity install|uninstall  # install/remove Antigravity IDE hooks
+perch antigravity install|uninstall  # install/remove Antigravity IDE hooks and the Perch sidecar
 perch status                         # relay, key, direct, watcher state
 perch version                        # client and relay versions
 perch pair <server> <code>           # connect or move this laptop; reloads a running watcher
