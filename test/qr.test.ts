@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { encodeQR, renderQRTerminal } from '../qr'
+import { encodeQR, renderQRTerminal } from '../src/qr'
 
 function expectFinder(m: boolean[][], r0: number, c0: number) {
   for (let dr = 0; dr < 7; dr++) {

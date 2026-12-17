@@ -15,17 +15,17 @@ import {
   resetCodexQueueCache,
   resolveHookAdapter,
   shellQuote,
-} from '../adapters'
+} from '../src/adapters'
 import {
   antigravityConfigPath,
   antigravitySidecarInstalled,
   installAntigravitySidecar,
   sendAntigravityPrompt,
   uninstallAntigravitySidecar,
-} from '../antigravity-sidecar'
-import { Watcher } from '../watcher'
+} from '../src/antigravity-sidecar'
+import { Watcher } from '../src/watcher'
 
-const hookScriptPath = new URL('../hook.ts', import.meta.url).pathname
+const hookScriptPath = new URL('../src/hook.ts', import.meta.url).pathname
 
 describe('adapter registry', () => {
   test('resolves known adapters and defaults legacy hooks to claude', () => {
@@ -809,7 +809,7 @@ describe('desktop prompt delivery', () => {
     ].join('\n') + '\n')
     chmodSync(exe, 0o755)
     const sock = join(dir, 'bridge.sock')
-    const bridgePath = new URL('../antigravity-bridge.ts', import.meta.url).pathname
+    const bridgePath = new URL('../src/antigravity-bridge.ts', import.meta.url).pathname
     const bridge = Bun.spawn([process.execPath, bridgePath], {
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
       env: { ...process.env, PERCH_ANTIGRAVITY_SOCKET: sock, ANTIGRAVITY_AGENTAPI_EXE: exe },
@@ -850,7 +850,7 @@ describe('desktop prompt delivery', () => {
     ].join('\n') + '\n')
     chmodSync(agentapi, 0o755)
     const sock = join(dir, 'bridge.sock')
-    const bridgePath = new URL('../antigravity-bridge.ts', import.meta.url).pathname
+    const bridgePath = new URL('../src/antigravity-bridge.ts', import.meta.url).pathname
     const bridge = Bun.spawn([process.execPath, bridgePath], {
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
       env: {

@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { TerminalScreen, charWidth } from '../screen'
+import { TerminalScreen, charWidth } from '../src/screen'
 
 const screen = (text: string, cols = 20, rows = 5) => {
   const s = new TerminalScreen(cols, rows)

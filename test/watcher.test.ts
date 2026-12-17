@@ -2,10 +2,10 @@ import { test, expect } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../watcher'
-import { resetCodexQueueCache } from '../adapters'
-import { Keys, fingerprint } from '../e2e'
-import { VERSION, PROTOCOL } from '../version'
+import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../src/watcher'
+import { resetCodexQueueCache } from '../src/adapters'
+import { Keys, fingerprint } from '../src/e2e'
+import { VERSION, PROTOCOL } from '../src/version'
 
 const msg = (type: string, body: any, session_id = 's1', id = crypto.randomUUID()): Msg => ({ id, type, session_id, body, ts: '' })
 const out = (w: Watcher) => (w.db.query('select json from outbox order by seq').all() as { json: string }[]).map((r) => JSON.parse(r.json))
@@ -1408,7 +1408,7 @@ test('a decision for an AskUserQuestion request reaches the hook with the answer
 })
 
 test('direct addresses are classified by network and never include public or loopback hosts', async () => {
-  const { directAddrs } = await import('../watcher')
+  const { directAddrs } = await import('../src/watcher')
   expect(directAddrs({
     en0: [{ address: '192.168.1.24', family: 'IPv4', internal: false }],
     utun3: [{ address: '100.120.43.88', family: 'IPv4', internal: false }],

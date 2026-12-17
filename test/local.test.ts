@@ -6,13 +6,13 @@ import { join } from 'node:path'
 import {
   Watcher, DirectService, directHandler, isPrivatePeer, serve,
   type Msg,
-} from '../watcher'
+} from '../src/watcher'
 import {
   Keys, directRequestProof, directResponseProof, sameProof,
   directSeal, directOpen, pairCodeChecksum, normalizePairCode, generatePairCode,
   fingerprint,
-} from '../e2e'
-import { VERSION, PROTOCOL } from '../version'
+} from '../src/e2e'
+import { VERSION, PROTOCOL } from '../src/version'
 
 const mk = () => new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
 const msg = (type: string, body: any, session_id = 's1', id = crypto.randomUUID()): Msg => ({ id, type, session_id, body, ts: '' })

@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { relayFetch, lookupDoh } from '../net'
+import { relayFetch, lookupDoh } from '../src/net'
 
 const DOH = 'https://doh.test/dns-query'
 const notFound = () => Object.assign(new TypeError('Unable to connect'), { code: 'ENOTFOUND' })

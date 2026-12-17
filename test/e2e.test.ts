@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test'
 import { generateKeyPairSync } from 'node:crypto'
-import { Keys, directRequestProof, directResponseProof, sameProof } from '../e2e'
+import { Keys, directRequestProof, directResponseProof, sameProof } from '../src/e2e'
 
 const mk = () => new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
 

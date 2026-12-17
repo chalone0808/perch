@@ -3,8 +3,8 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Watcher, directHandler, type Msg } from '../watcher'
-import { Keys, directRequestProof, directResponseProof, sameProof } from '../e2e'
+import { Watcher, directHandler, type Msg } from '../src/watcher'
+import { Keys, directRequestProof, directResponseProof, sameProof } from '../src/e2e'
 
 const mk = () => new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
 const msg = (type: string, body: any, session_id = 's1', id = crypto.randomUUID()): Msg => ({ id, type, session_id, body, ts: '' })
@@ -103,7 +103,7 @@ test('direct inbox entries carry the machine, like the relay adds', async () => 
 
 test('DirectService opens a port and closes it on stop', async () => {
   const { w, machine } = setup()
-  const { DirectService } = await import('../watcher')
+  const { DirectService } = await import('../src/watcher')
   const svc = new DirectService(w, 'mac', machine, 0)
   svc.start()
   expect(svc.listening).toBe(true)

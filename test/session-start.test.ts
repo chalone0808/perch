@@ -6,9 +6,9 @@ import { join } from 'node:path'
 import {
   effectiveRoot, readStartConfig, resolveSessionTarget, startAdvertisement, validateSessionName,
   writeStartConfig,
-} from '../session-start'
-import { ensureProjectTrust, setCodexProjectTrust } from '../trust'
-import { Watcher } from '../watcher'
+} from '../src/session-start'
+import { ensureProjectTrust, setCodexProjectTrust } from '../src/trust'
+import { Watcher } from '../src/watcher'
 
 const temp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix))
 
