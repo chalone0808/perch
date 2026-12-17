@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -11,9 +11,18 @@ import {
   codexHooksHint,
   codexHooksPath,
   getAdapter,
+  resolveCodexQueueBin,
+  resetCodexQueueCache,
   resolveHookAdapter,
   shellQuote,
 } from '../adapters'
+import {
+  antigravityConfigPath,
+  antigravitySidecarInstalled,
+  installAntigravitySidecar,
+  sendAntigravityPrompt,
+  uninstallAntigravitySidecar,
+} from '../antigravity-sidecar'
 import { Watcher } from '../watcher'
 
 const hookScriptPath = new URL('../hook.ts', import.meta.url).pathname
@@ -582,11 +591,13 @@ describe('end-to-end hook.ts against Watcher', () => {
         session_id: 'ag-desk-1',
         body: { text: 'hello desktop' },
       })
-      await env.w.flush('ag-desk-1')
-      const failed = (env.w.db.query('select json from outbox order by seq').all() as { json: string }[])
-        .map((r) => JSON.parse(r.json))
-        .find((m) => m.type === 'delivery_failed')
-      expect(failed?.body?.error).toBe('desktop session does not accept typed prompts')
+      let failed: any
+      for (let i = 0; i < 80 && !failed; i++) {
+        await Bun.sleep(25)
+        failed = events().find((m) => m.type === 'delivery_failed')
+      }
+      // No sidecar was installed in this throwaway home, so the prompt cannot be delivered.
+      expect(failed?.body?.error).toContain('perch antigravity install')
     } finally {
       env.cleanup()
     }
@@ -645,5 +656,229 @@ describe('phone-started launch args', () => {
     expect(agyAdapter.resumeSessionId?.(['--conversation=../x'])).toBeNull()
     expect(agyAdapter.resumeSessionId?.(['--conversation', '--model'])).toBeNull()
     expect(agyAdapter.resumeSessionId?.(['--conversation=abc def'])).toBeNull()
+  })
+})
+
+describe('desktop prompt delivery', () => {
+  /// A stand-in for the Codex CLI: answers the queue-support probe and records real queue calls.
+  function fakeCodex(dir: string): { bin: string; log: string } {
+    const bin = join(dir, 'codex')
+    const log = join(dir, 'queue.log')
+    writeFileSync(bin, [
+      `#!${process.execPath}`,
+      `import { appendFileSync } from 'node:fs'`,
+      `const a = process.argv.slice(2)`,
+      `if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <TEXT>'); process.exit(0) }`,
+      `appendFileSync(${JSON.stringify(log)}, JSON.stringify(a) + '\\n')`,
+    ].join('\n') + '\n')
+    chmodSync(bin, 0o755)
+    return { bin, log }
+  }
+
+  function withCodexBin<T>(bin: string, run: () => Promise<T>): Promise<T> {
+    const previous = process.env.PERCH_CODEX_BIN
+    process.env.PERCH_CODEX_BIN = bin
+    resetCodexQueueCache()
+    return run().finally(() => {
+      if (previous === undefined) delete process.env.PERCH_CODEX_BIN
+      else process.env.PERCH_CODEX_BIN = previous
+      resetCodexQueueCache()
+    })
+  }
+
+  test('Codex prompts are queued into the existing thread with untouched text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-codex-queue-'))
+    const { bin, log } = fakeCodex(dir)
+    try {
+      await withCodexBin(bin, async () => {
+        expect(resolveCodexQueueBin()).toBe(bin)
+        const text = 'line one — ünïcode\nline two'
+        expect(await codexAdapter.sendDesktopPrompt!({ sessionId: 'abc-123', text, homeDir: dir, perchHome: dir }))
+          .toEqual({ ok: true })
+        expect(JSON.parse(readFileSync(log, 'utf8').trim()))
+          .toEqual(['queue', '--thread=abc-123', `--message=${text}`])
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Codex delivery failures surface the CLI error and reject unsafe ids', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-codex-queue-'))
+    const bin = join(dir, 'codex')
+    writeFileSync(bin, [
+      `#!${process.execPath}`,
+      `const a = process.argv.slice(2)`,
+      `if (a[0] === 'queue' && a[1] === '--help') { console.log('--thread'); process.exit(0) }`,
+      `console.error('Error: no rollout found for thread id nope')`,
+      `process.exit(1)`,
+    ].join('\n') + '\n')
+    chmodSync(bin, 0o755)
+    try {
+      await withCodexBin(bin, async () => {
+        const failed = await codexAdapter.sendDesktopPrompt!({
+          sessionId: 'nope', text: 'hello', homeDir: dir, perchHome: dir,
+        })
+        expect(failed.ok).toBe(false)
+        expect(failed.error).toContain('no rollout found')
+        const unsafe = await codexAdapter.sendDesktopPrompt!({
+          sessionId: '--help', text: 'hello', homeDir: dir, perchHome: dir,
+        })
+        expect(unsafe.ok).toBe(false)
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Antigravity installs and removes only its own sidecar', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-sidecar-'))
+    try {
+      const configPath = antigravityConfigPath(home)
+      mkdirSync(join(home, '.gemini', 'config'), { recursive: true })
+      writeFileSync(configPath, JSON.stringify({
+        userSettings: { theme: 'dark' },
+        sidecars: { 'swarm/swarm_board': { projectId: 'p-1', enabled: true } },
+      }))
+      const res = installAntigravitySidecar({
+        homeDir: home, perchHome: join(home, '.perch'), bunPath: '/opt/bun',
+      })
+      const config = JSON.parse(readFileSync(configPath, 'utf8'))
+      expect(config.userSettings.theme).toBe('dark')
+      expect(config.sidecars['swarm/swarm_board'].projectId).toBe('p-1')
+      expect(config.sidecars.perch.enabled).toBe(true)
+      const manifest = JSON.parse(readFileSync(join(res.path, 'sidecar.json'), 'utf8'))
+      expect(manifest.command).toBe('/opt/bun')
+      expect(manifest.args).toEqual(['bridge.ts'])
+      expect(manifest.restart_policy).toBe('always')
+      expect(existsSync(join(res.path, 'bridge.ts'))).toBe(true)
+      expect(antigravitySidecarInstalled(home)).toBe(true)
+
+      uninstallAntigravitySidecar({ homeDir: home })
+      const after = JSON.parse(readFileSync(configPath, 'utf8'))
+      expect(after.sidecars.perch).toBeUndefined()
+      expect(after.sidecars['swarm/swarm_board'].enabled).toBe(true)
+      expect(existsSync(res.path)).toBe(false)
+      expect(antigravitySidecarInstalled(home)).toBe(false)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('Antigravity prompts travel over the sidecar socket', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-sidecar-'))
+    const sock = join(dir, 'sidecar.sock')
+    const previous = process.env.PERCH_ANTIGRAVITY_SOCKET
+    process.env.PERCH_ANTIGRAVITY_SOCKET = sock
+    const seen: any[] = []
+    const server = Bun.serve({
+      unix: sock,
+      async fetch(req) {
+        seen.push(await req.json())
+        return Response.json({ ok: true })
+      },
+    })
+    try {
+      expect(await sendAntigravityPrompt({
+        conversationId: 'conv-1', text: 'hello\nworld', homeDir: dir,
+      })).toEqual({ ok: true })
+      expect(seen).toEqual([{ conversation_id: 'conv-1', text: 'hello\nworld' }])
+    } finally {
+      server.stop(true)
+      if (previous === undefined) delete process.env.PERCH_ANTIGRAVITY_SOCKET
+      else process.env.PERCH_ANTIGRAVITY_SOCKET = previous
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the sidecar bridge uses language_server agentapi and drops boot-log noise', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-bridge-'))
+    const binDir = join(dir, 'bin')
+    mkdirSync(binDir)
+    const log = join(dir, 'agentapi.log')
+    // Antigravity sets ANTIGRAVITY_AGENTAPI_EXE to its language_server binary; `agentapi` there
+    // is a subcommand, not a separate executable.
+    const exe = join(binDir, 'language_server')
+    writeFileSync(exe, [
+      `#!${process.execPath}`,
+      `import { appendFileSync } from 'node:fs'`,
+      `appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+      `console.error('ERROR: logging before google.Init: I1216 22:44:39.781858 1 server.go:3499] Starting language server process')`,
+      `console.error('conversation not found')`,
+      `process.exit(1)`,
+    ].join('\n') + '\n')
+    chmodSync(exe, 0o755)
+    const sock = join(dir, 'bridge.sock')
+    const bridgePath = new URL('../antigravity-bridge.ts', import.meta.url).pathname
+    const bridge = Bun.spawn([process.execPath, bridgePath], {
+      stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      env: { ...process.env, PERCH_ANTIGRAVITY_SOCKET: sock, ANTIGRAVITY_AGENTAPI_EXE: exe },
+    })
+    try {
+      let up = false
+      for (let i = 0; i < 100 && !up; i++) {
+        await Bun.sleep(25)
+        try { up = (await fetch('http://perch/health', { unix: sock })).ok } catch {}
+      }
+      expect(up).toBe(true)
+      const res = await fetch('http://perch/send', {
+        unix: sock,
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ conversation_id: 'conv-9', text: 'hello' }),
+      })
+      expect(await res.json()).toEqual({ ok: false, error: 'conversation not found' })
+      expect(JSON.parse(readFileSync(log, 'utf8').trim()))
+        .toEqual(['agentapi', 'send-message', '--as-user', 'conv-9', 'hello'])
+    } finally {
+      bridge.kill()
+      await bridge.exited
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the sidecar bridge runs agentapi --as-user with the exact prompt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perch-bridge-'))
+    const binDir = join(dir, 'bin')
+    mkdirSync(binDir)
+    const log = join(dir, 'agentapi.log')
+    const agentapi = join(binDir, 'agentapi')
+    writeFileSync(agentapi, [
+      `#!${process.execPath}`,
+      `import { appendFileSync } from 'node:fs'`,
+      `appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+    ].join('\n') + '\n')
+    chmodSync(agentapi, 0o755)
+    const sock = join(dir, 'bridge.sock')
+    const bridgePath = new URL('../antigravity-bridge.ts', import.meta.url).pathname
+    const bridge = Bun.spawn([process.execPath, bridgePath], {
+      stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      env: {
+        ...process.env,
+        PERCH_ANTIGRAVITY_SOCKET: sock,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+      },
+    })
+    try {
+      let up = false
+      for (let i = 0; i < 100 && !up; i++) {
+        await Bun.sleep(25)
+        try { up = (await fetch('http://perch/health', { unix: sock })).ok } catch {}
+      }
+      expect(up).toBe(true)
+      const res = await fetch('http://perch/send', {
+        unix: sock,
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ conversation_id: 'conv-9', text: 'hello\nworld' }),
+      })
+      expect(await res.json()).toEqual({ ok: true })
+      expect(JSON.parse(readFileSync(log, 'utf8').trim()))
+        .toEqual(['send-message', '--as-user', 'conv-9', 'hello\nworld'])
+    } finally {
+      bridge.kill()
+      await bridge.exited
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

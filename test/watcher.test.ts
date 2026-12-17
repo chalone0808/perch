@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test'
-import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../watcher'
+import { resetCodexQueueCache } from '../adapters'
 import { Keys, fingerprint } from '../e2e'
 import { VERSION, PROTOCOL } from '../version'
 
@@ -324,6 +325,215 @@ test('an app-generated suggestion request never creates or announces a session',
 
   w.endFromHook({ session_id: 'sug', reason: 'other', keys: null })
   expect(out(w).map((m) => m.type)).not.toContain('session_end')
+})
+
+// A stand-in for the Codex CLI's `queue` subcommand: answers the support probe and records calls.
+const fakeCodex = (dir: string, { fail = false } = {}) => {
+  const bin = join(dir, 'codex')
+  const log = join(dir, 'queue.log')
+  writeFileSync(bin, [
+    `#!${process.execPath}`,
+    `import { appendFileSync } from 'node:fs'`,
+    `const a = process.argv.slice(2)`,
+    `if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <TEXT>'); process.exit(0) }`,
+    ...(fail ? [`console.error('Error: thread is not loaded')`, `process.exit(1)`] : [
+      `appendFileSync(${JSON.stringify(log)}, JSON.stringify(a) + '\\n')`,
+    ]),
+  ].join('\n') + '\n')
+  chmodSync(bin, 0o755)
+  return { bin, log }
+}
+
+const withCodexBin = async <T>(bin: string, run: () => Promise<T>): Promise<T> => {
+  const previous = process.env.PERCH_CODEX_BIN
+  process.env.PERCH_CODEX_BIN = bin
+  resetCodexQueueCache()
+  try { return await run() } finally {
+    if (previous === undefined) delete process.env.PERCH_CODEX_BIN
+    else process.env.PERCH_CODEX_BIN = previous
+    resetCodexQueueCache()
+  }
+}
+
+test('desktop prompts are queued through the adapter in order, never typed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-queue-'))
+  const { bin, log } = fakeCodex(dir)
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  try {
+    await withCodexBin(bin, async () => {
+      w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'cx-desk', cwd: '/work', text: 'existing chat', keys: null,
+        agent: 'codex', agent_desktop: true,
+      })
+      w.receive(msg('prompt', { text: 'one' }, 'cx-desk'))
+      w.receive(msg('prompt', { text: 'two\nlines' }, 'cx-desk'))
+      await settle()
+      expect(existsSync(log)).toBe(false) // Home: the queue waits
+      w.receive(msg('presence', { away: true }, null as any))
+      expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+      const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+      expect(calls).toEqual([
+        ['queue', '--thread=cx-desk', '--message=one'],
+        ['queue', '--thread=cx-desk', '--message=two\nlines'],
+      ])
+      expect(out(w).find((m) => m.type === 'delivered')?.body.ids).toHaveLength(2)
+      // A second flush (a hook firing again, a phone retry) must not queue anything twice.
+      await w.flush('cx-desk')
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2)
+      expect(out(w).map((m) => m.type)).not.toContain('delivery_failed')
+    })
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('desktop prompts wait while an approval is open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-approval-'))
+  const { bin, log } = fakeCodex(dir)
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  try {
+    await withCodexBin(bin, async () => {
+      w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'cx-desk', cwd: '/work', text: 'hello', keys: null, agent: 'codex', agent_desktop: true,
+      })
+      w.away = true
+      w.db.run(
+        'insert into pending_perms (id, session_id, tool, input, created, last_poll) values (?, ?, ?, ?, ?, ?)',
+        ['perm-1', 'cx-desk', 'Bash', '{}', Date.now(), Date.now()],
+      )
+      w.receive(msg('prompt', { text: 'after approval' }, 'cx-desk'))
+      await settle()
+      expect(existsSync(log)).toBe(false)
+
+      w.db.run('update pending_perms set decision = ? where id = ?', ['{"behavior":"allow"}', 'perm-1'])
+      await w.flush('cx-desk')
+      expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+      expect(JSON.parse(readFileSync(log, 'utf8').trim()))
+        .toEqual(['queue', '--thread=cx-desk', '--message=after approval'])
+    })
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('desktop sessions advertise whether phone prompts can be delivered', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-capability-'))
+  const { bin } = fakeCodex(dir)
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  try {
+    await withCodexBin(bin, async () => {
+      w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'cx-desk', cwd: '/work', text: 'hello', keys: null,
+        agent: 'codex', agent_desktop: true,
+      })
+      w.sessionStart({ session_id: 'ag-desk', cwd: '/work', keys: null, agent: 'antigravity', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'ag-desk', cwd: '/work', text: 'hello', keys: null,
+        agent: 'antigravity', agent_desktop: true,
+      })
+      w.sessionStart({ session_id: 'cli', cwd: '/work', keys: '/tmp/k.sock', agent: 'claude' })
+      const starts = out(w).filter((m) => m.type === 'session_start')
+      expect(starts.find((m) => m.session_id === 'cx-desk')?.body.can_receive_prompts).toBe(true)
+      // No sidecar in this throwaway home: Antigravity chats stay read-only until install.
+      expect(starts.find((m) => m.session_id === 'ag-desk')?.body.can_receive_prompts).toBe(false)
+      expect(starts.find((m) => m.session_id === 'cli')?.body.can_receive_prompts).toBe(true)
+    })
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a capability change re-advertises an already-announced desktop session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-refresh-'))
+  const { bin } = fakeCodex(dir)
+  const previous = process.env.PERCH_CODEX_BIN
+  process.env.PERCH_CODEX_BIN = join(dir, 'missing-codex')
+  resetCodexQueueCache()
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  const starts = () => out(w).filter((m) => m.type === 'session_start')
+  try {
+    w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+    w.userPrompt({
+      session_id: 'cx-desk', cwd: '/work', text: 'hello', keys: null, agent: 'codex', agent_desktop: true,
+    })
+    expect(starts()).toHaveLength(1)
+    expect(starts()[0].body.can_receive_prompts).toBe(false)
+
+    process.env.PERCH_CODEX_BIN = bin
+    resetCodexQueueCache()
+    w.refreshCapabilities()
+    expect(starts()).toHaveLength(2)
+    expect(starts()[1].body.can_receive_prompts).toBe(true)
+
+    // Nothing changed: a later pass must not keep re-sending session_start.
+    w.refreshCapabilities()
+    expect(starts()).toHaveLength(2)
+  } finally {
+    if (previous === undefined) delete process.env.PERCH_CODEX_BIN
+    else process.env.PERCH_CODEX_BIN = previous
+    resetCodexQueueCache()
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed desktop delivery is reported and leaves the message visible', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-fail-'))
+  const { bin } = fakeCodex(dir, { fail: true })
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  try {
+    await withCodexBin(bin, async () => {
+      w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'cx-desk', cwd: '/work', text: 'hello', keys: null,
+        agent: 'codex', agent_desktop: true,
+      })
+      w.receive(msg('presence', { away: true }, null as any))
+      w.receive(msg('prompt', { text: 'will fail' }, 'cx-desk'))
+      expect(await waitFor(() => out(w).some((m) => m.type === 'delivery_failed'))).toBe(true)
+      const failed = out(w).find((m) => m.type === 'delivery_failed')
+      expect(failed?.body.error).toContain('thread is not loaded')
+      expect(out(w).map((m) => m.type)).not.toContain('delivered')
+      expect(w.typed).toHaveLength(0)
+    })
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a restart during a desktop send fails it but delivers still-queued messages', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-recover-'))
+  const { bin, log } = fakeCodex(dir)
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+  try {
+    await withCodexBin(bin, async () => {
+      w.sessionStart({ session_id: 'cx-desk', cwd: '/work', keys: null, agent: 'codex', agent_desktop: true })
+      w.userPrompt({
+        session_id: 'cx-desk', cwd: '/work', text: 'hello', keys: null, agent: 'codex', agent_desktop: true,
+      })
+      w.away = true
+      w.db.run('insert into inbox values (?, ?, ?, ?, ?)', ['inflight', 'cx-desk', 'prompt', '{"text":"hi"}', 'typing'])
+      w.db.run('insert into inbox values (?, ?, ?, ?, ?)', ['waiting', 'cx-desk', 'prompt', '{"text":"resume"}', 'queued'])
+      w.recoverDesktopDeliveries()
+      const failed = out(w).find((m) => m.type === 'delivery_failed')
+      expect(failed?.body.ids).toEqual(['inflight'])
+      expect(failed?.body.error).toContain('restarted')
+      expect((w.db.query('select state from inbox where id = ?').get('inflight') as { state: string }).state).toBe('failed')
+      expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+      expect(JSON.parse(readFileSync(log, 'utf8').trim()))
+        .toEqual(['queue', '--thread=cx-desk', '--message=resume'])
+    })
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('a phone answer to a terminal-owned approval is typed into the CLI prompt', async () => {
