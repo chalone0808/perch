@@ -11,8 +11,11 @@
 // 0.5.15 serializes desktop delivery, persists echo correlation across restarts, reports the
 // two-stage accepted/consumed delivery state, gates progress on relay protocol 6, and checks the
 // Antigravity sidecar's runtime health before advertising prompts.
-export const VERSION = '0.5.15'
+// 0.5.16 adds opt-in native Codex composer predictions over encrypted prediction controls.
+// 0.5.17 adds the opt-in Independent provider (bounded visible context to a configured endpoint).
+export const VERSION = '0.5.17'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
-export const PROTOCOL = 8
+// 9 adds encrypted composer prediction requests and replies (native provider).
+export const PROTOCOL = 9
