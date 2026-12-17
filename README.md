@@ -13,7 +13,10 @@ envelopes it cannot read.
 This repository contains the laptop client. The relay is in the
 `chalone0808/perch-relay` repository. The iOS app is not in this repository.
 
-The client code is at the repository root; its tests are in `test/`.
+The client code is under `src/`; its tests are in `test/`. The root `perch.ts`,
+`hook.ts`, and `watcher.ts` are small compatibility shims for installs that were
+updated in place, so old absolute hook paths and the previous updater keep
+working.
 
 The client needs [Bun](https://bun.sh) and the agent you want to use on `PATH`
 ([Claude Code](https://claude.com/claude-code), Codex, or Antigravity).
