@@ -15,6 +15,7 @@ import {
 } from './e2e'
 import { relayFetch } from './net'
 import { getAdapter } from './adapters'
+import { refreshInstalledHooks } from './hook-refresh'
 import {
   START_AGENTS, effectiveRoot, normalizeStartConfig, readStartConfig,
   resolveSessionTarget, startAdvertisement, validateSessionName, writeStartConfig,
@@ -686,6 +687,16 @@ export class Watcher {
     this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)', [m.id, JSON.stringify(m), Date.now()])
     this.onOutbox()
     for (const wake of [...this.directWaiters]) wake()
+  }
+
+  /// Progress for a client update. The app keys by machine, so a CLI-driven update (which has no
+  /// session) shows on the same card as a phone-driven one.
+  emitUpdateProgress(phase: string, percent: number, session_id: string | null = null) {
+    this.emit('update_progress', session_id, {
+      machine: this.machine ?? hostname(),
+      phase,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+    })
   }
 
   // The phone's live turn indicator is fed from here: the same set that gates typing also says
@@ -1601,13 +1612,22 @@ export class Watcher {
           })
         }
         if (Date.now() - Number(this.get('last_update') ?? 0) < 5 * 60_000) return reply(false, { error: 'already updated recently' })
-        if (!existsSync(`${this.updateDir}/.git`)) return reply(false, { error: 'this perch is not a git checkout; update it manually' })
+        if (!existsSync(`${this.updateDir}/.git`)) {
+          this.emitUpdateProgress('failed', 100, s)
+          return reply(false, { error: 'this perch is not a git checkout; update it manually' })
+        }
+        this.emitUpdateProgress('pulling', 15, s)
         const pull = this.gitSync(['pull', '--ff-only'])
         if (pull.exitCode !== 0) {
           const detail = (pull.stderr.toString().trim().split('\n').pop() ?? '').slice(0, 200)
+          this.emitUpdateProgress('failed', 100, s)
           return reply(false, { error: detail || 'git pull failed' })
         }
         this.set('last_update', String(Date.now()))
+        // The new watcher announces the remaining phases when it boots.
+        this.set('update_pending', String(Date.now()))
+        this.emitUpdateProgress('pulled', 60, s)
+        this.emitUpdateProgress('restarting', 75, s)
         reply(true)
         // This watcher still runs the old modules; restart into the pulled checkout. The result
         // above is already in the outbox, so the next watcher delivers it.
@@ -2897,6 +2917,18 @@ export function serve(w: Watcher, unix = SOCK) {
             ? json(await w.startPermission({ ...b, signal: req.signal }))
             : json({ decision: await w.permission(b, req.signal) })
         case '/inject': return json(w.receive({ id: randomUUID(), ts: new Date().toISOString(), ...b }) ?? {})
+        case '/update/progress': {
+          if (req.method !== 'POST') return json({ error: 'POST only' }, { status: 405 })
+          if (typeof b.phase !== 'string' || typeof b.percent !== 'number') {
+            return json({ error: 'phase and percent required' }, { status: 400 })
+          }
+          w.emitUpdateProgress(b.phase, b.percent)
+          // The new watcher finishes the progress bar on boot; a CLI update that needs no restart
+          // (or failed) clears the marker itself.
+          if (b.phase === 'pulled' || b.phase === 'restarting') w.set('update_pending', String(Date.now()))
+          if (b.phase === 'ready' || b.phase === 'failed') w.set('update_pending', '0')
+          return json({ ok: true })
+        }
         case '/direct': {
           if (req.method !== 'POST') return json({ error: 'POST only' }, { status: 405 })
           if (typeof b.enabled !== 'boolean') return json({ error: 'enabled must be a boolean' }, { status: 400 })
@@ -3010,9 +3042,37 @@ if (launchedAsWatcher) {
     }
   }
   bootLocal()
+  // A CLI or phone update set this before restarting; finish its progress bar once the new code is
+  // live. The timestamp keeps an old value from showing progress on an unrelated restart.
+  const pendingUpdateAt = Number(w.get('update_pending') ?? 0)
+  const continueUpdateProgress = pendingUpdateAt > 0 && Date.now() - pendingUpdateAt < 10 * 60_000
+  if (continueUpdateProgress) w.emitUpdateProgress('starting', 85)
+  // Refresh hooks for agents installed before this client version, and add the Antigravity
+  // sidecar once for users who already had its hooks. The hook path stays at the root shim so a
+  // Codex Desktop trust approval written for an earlier release keeps working.
+  try {
+    const n = Number(process.env.PERCH_PERMISSION_TIMEOUT)
+    const permissionTimeout = Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 2_147_483) : 7 * 24 * 3600
+    const refreshed = refreshInstalledHooks({
+      homeDir: w.home,
+      perchHome: w.perchHome,
+      bunPath: process.execPath,
+      hookScriptPath: join(import.meta.dir, '..', 'hook.ts'),
+      permissionTimeout,
+    })
+    if (refreshed.length) {
+      console.error(new Date().toISOString(), `refreshed installed hooks: ${refreshed.join(', ')}`)
+    }
+  } catch (e) {
+    console.error(new Date().toISOString(), 'hook refresh failed:', (e as Error).message)
+  }
   // Relay/local reachability is known now, so recovered delivery failures can reach the phone.
   w.recoverDesktopDeliveries()
   w.refreshCapabilities()
+  if (pendingUpdateAt > 0) {
+    if (continueUpdateProgress) w.emitUpdateProgress('ready', 100)
+    w.set('update_pending', '0')
+  }
 
   serve(w)
   chmodSync(SOCK, 0o600) // only this user can inject prompts

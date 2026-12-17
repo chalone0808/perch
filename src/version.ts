@@ -6,7 +6,9 @@
 // frozen Flutter app no longer shows a duplicate of a prompt typed on the phone.
 // 0.5.13 adds desktop prompt delivery: Codex conversations accept `codex queue`, and the
 // Antigravity IDE accepts prompts through a Perch sidecar using `agentapi --as-user`.
-export const VERSION = '0.5.13'
+// 0.5.14 refreshes installed hooks after an update and streams update checkpoints for the phone's
+// progress bar (CLI and phone-driven updates).
+export const VERSION = '0.5.14'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.

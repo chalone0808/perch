@@ -99,6 +99,18 @@ function installAntigravityHooks(opts: InstallHooksOptions): { configPath: strin
   return { configPath, changed: before !== serialized }
 }
 
+/// True when this machine already has enabled user-level Perch hooks for Antigravity/agy. A
+/// deliberately disabled entry is left alone by the update refresh.
+export function antigravityHooksInstalled(homeDir: string): boolean {
+  const configPath = antigravityHooksPath(homeDir)
+  if (!existsSync(configPath)) return false
+  try {
+    return readJsonFile(configPath)[HOOK_KEY]?.enabled === true
+  } catch {
+    return false
+  }
+}
+
 function uninstallAntigravityHooks(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean } {
   const configPath = antigravityHooksPath(opts.homeDir)
   if (!existsSync(configPath)) return { configPath, removed: false }

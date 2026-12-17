@@ -38,7 +38,9 @@ const permissionTimeout = (() => {
   const n = Number(process.env.PERCH_PERMISSION_TIMEOUT)
   return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MAX_HOOK_TIMEOUT) : 7 * 24 * 3600
 })()
-const hookScriptPath = new URL('./hook.ts', import.meta.url).pathname
+// Keep this path stable across client layouts: it is written into agent hook configs, and
+// changing it can invalidate a Codex Desktop hook trust approval. The root shim forwards to src/.
+const hookScriptPath = new URL('../hook.ts', import.meta.url).pathname
 const call = (path: string, body?: unknown) =>
   fetch(`http://perch${path}`, { unix: SOCK, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) })
     .then((r) => r.json())
@@ -49,6 +51,15 @@ const readConfig = (): any | null => {
 const callOrNull = (path: string, body?: unknown) =>
   fetch(`http://perch${path}`, { unix: SOCK, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) })
     .then((r) => (r.ok ? r.json() : null)).catch(() => null)
+// Checkpoints for the phone's update bar. A missing watcher means no phone to show them on.
+const reportUpdate = (phase: string, percent: number) =>
+  fetch('http://perch/update/progress', {
+    unix: SOCK,
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ phase, percent }),
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => {})
 
 switch (cmd) {
   case 'claude':
@@ -81,9 +92,11 @@ switch (cmd) {
       console.error(`${repo} is not a git checkout; rerun the installer to update`)
       process.exit(1)
     }
+    await reportUpdate('pulling', 15)
     const before = git('rev-parse', 'HEAD').stdout.toString().trim()
     const pull = git('pull', '--ff-only')
     if (pull.exitCode !== 0) {
+      await reportUpdate('failed', 100)
       console.error(`git pull failed in ${repo}:\n${pull.stderr.toString().trim()}`)
       process.exit(1)
     }
@@ -91,7 +104,13 @@ switch (cmd) {
     if (before === after) { console.log('already up to date'); break }
     const changed = git('diff', '--name-only', before, after).stdout.toString().split('\n')
     console.log(git('log', '--oneline', `${before}..${after}`).stdout.toString().trim())
-    if (changed.some((f) => f.endsWith('.ts')) && existsSync(SOCK)) await restartWatcher()
+    await reportUpdate('pulled', 60)
+    if (changed.some((f) => f.endsWith('.ts')) && existsSync(SOCK)) {
+      await reportUpdate('restarting', 75)
+      await restartWatcher()
+    } else {
+      await reportUpdate('ready', 100)
+    }
     console.log('running agent sessions pick up hook changes when restarted')
     break
   }

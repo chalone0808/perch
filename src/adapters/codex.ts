@@ -46,6 +46,20 @@ function isPerchEntry(entry: any): boolean {
   return false
 }
 
+/// True when this machine already has user-level Perch hooks for Codex. Used after an update to
+/// refresh the hook events only for agents the user actually set up.
+export function codexHooksInstalled(homeDir: string): boolean {
+  const path = codexHooksPath(homeDir)
+  if (!existsSync(path)) return false
+  try {
+    const existing = readJsonFile(path)
+    return Object.values(existing.hooks ?? {}).some((entries: any) =>
+      Array.isArray(entries) && entries.some((entry: any) => isPerchEntry(entry)))
+  } catch {
+    return false
+  }
+}
+
 function readJsonFile(path: string): Record<string, any> {
   if (!existsSync(path)) return {}
   const parsed = JSON.parse(readFileSync(path, 'utf8'))

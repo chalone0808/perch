@@ -70,6 +70,13 @@ export function antigravitySidecarInstalled(homeDir: string): boolean {
   return existsSync(join(antigravitySidecarDir(homeDir), 'sidecar.json')) && sidecarEnabled(homeDir)
 }
 
+/// Whether the sidecar was never installed, installed and enabled, or deliberately disabled.
+/// An update refreshes the first two but must leave a user-disabled sidecar disabled.
+export function antigravitySidecarState(homeDir: string): 'missing' | 'enabled' | 'disabled' {
+  if (!existsSync(join(antigravitySidecarDir(homeDir), 'sidecar.json'))) return 'missing'
+  return sidecarEnabled(homeDir) ? 'enabled' : 'disabled'
+}
+
 function bridgeSource(): string {
   return readFileSync(new URL('./antigravity-bridge.ts', import.meta.url), 'utf8')
 }

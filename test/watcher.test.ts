@@ -50,6 +50,15 @@ test('version and protocol are reported locally and in sync', async () => {
   } finally { server.stop(true) }
 })
 
+test('update progress is a transient, machine-scoped outbox message', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.machine = 'test-machine'
+  w.emitUpdateProgress('pulling', 15.6)
+  const message = out(w).find((m) => m.type === 'update_progress')
+  expect(message?.body).toEqual({ machine: 'test-machine', phase: 'pulling', percent: 16 })
+  expect(message?.session_id ?? null).toBeNull()
+})
+
 test('failed syncs back off exponentially and cap out at a minute', () => {
   expect(retryDelay(1, () => 0)).toBe(1_000) // 2s base, half-jittered
   expect(retryDelay(1, () => 1)).toBe(2_000)
