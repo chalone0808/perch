@@ -1,7 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  antigravitySidecarDisabled,
+  antigravitySidecarHealth,
   antigravitySidecarInstalled,
+  antigravitySidecarState,
   installAntigravitySidecar,
   sendAntigravityPrompt,
   uninstallAntigravitySidecar,
@@ -240,6 +243,19 @@ export const antigravityAdapter: AgentAdapter = {
   installSidecar: (opts) => installAntigravitySidecar(opts),
   uninstallSidecar: (opts) => uninstallAntigravitySidecar(opts),
   desktopPromptAvailable: ({ homeDir }) => antigravitySidecarInstalled(homeDir),
+  desktopPromptHealth: ({ homeDir }) => antigravitySidecarHealth(homeDir),
+  desktopPromptUnavailableReason: ({ homeDir }) => {
+    switch (antigravitySidecarState(homeDir)) {
+      case 'disabled':
+        return antigravitySidecarDisabled(homeDir)
+          ? 'Antigravity prompt delivery is turned off in ~/.gemini/config/config.json.'
+          : 'Run `perch antigravity install` and restart Antigravity to accept prompts from Perch.'
+      case 'missing':
+        return 'Run `perch antigravity install` and restart Antigravity to accept prompts from Perch.'
+      default:
+        return 'Antigravity is not running the Perch sidecar; restart Antigravity.'
+    }
+  },
   sendDesktopPrompt: ({ sessionId, text, homeDir }) =>
     sendAntigravityPrompt({ conversationId: sessionId, text, homeDir }),
 }

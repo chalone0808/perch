@@ -48,8 +48,8 @@ function isPerchEntry(entry: any): boolean {
 
 /// True when this machine already has user-level Perch hooks for Codex. Used after an update to
 /// refresh the hook events only for agents the user actually set up.
-export function codexHooksInstalled(homeDir: string): boolean {
-  const path = codexHooksPath(homeDir)
+export function codexHooksInstalled(homeDir: string, env: Record<string, string | undefined> = process.env): boolean {
+  const path = codexHooksPath(homeDir, env)
   if (!existsSync(path)) return false
   try {
     const existing = readJsonFile(path)
@@ -234,6 +234,8 @@ export const codexAdapter: AgentAdapter = {
   // turn into the existing thread; the desktop app polls the queue and fires the normal
   // UserPromptSubmit/Stop hooks when it consumes it.
   desktopPromptAvailable: () => resolveCodexQueueBin() != null,
+  desktopPromptUnavailableReason: () =>
+    'Install a Codex CLI that supports `codex queue` (Codex Desktop bundles one) to accept prompts from Perch.',
   sendDesktopPrompt: ({ sessionId, text }) => queueCodexPrompt(sessionId, text),
 
   formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {
@@ -263,7 +265,7 @@ export const codexAdapter: AgentAdapter = {
   },
 
   installHooks(opts: InstallHooksOptions): { configPath: string; changed: boolean } {
-    const configPath = codexHooksPath(opts.homeDir)
+    const configPath = codexHooksPath(opts.homeDir, opts.env)
     mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 })
     const existing = readJsonFile(configPath)
     const existingHooks = existing.hooks && typeof existing.hooks === 'object' ? { ...existing.hooks } : {}
@@ -279,8 +281,8 @@ export const codexAdapter: AgentAdapter = {
     return { configPath, changed: before !== serialized }
   },
 
-  uninstallHooks(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean } {
-    const configPath = codexHooksPath(opts.homeDir)
+  uninstallHooks(opts: { homeDir: string; perchHome: string; env?: Record<string, string | undefined> }): { configPath: string; removed: boolean } {
+    const configPath = codexHooksPath(opts.homeDir, opts.env)
     if (!existsSync(configPath)) return { configPath, removed: false }
     const existing = readJsonFile(configPath)
     if (!existing.hooks || typeof existing.hooks !== 'object') return { configPath, removed: false }

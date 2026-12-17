@@ -22,6 +22,7 @@ import {
   type StartAgent, type StartConfig,
 } from './session-start'
 import { ensureProjectTrust } from './trust'
+import { acquireUpdateLock } from './update-lock'
 import type { ScreenSnapshot } from './screen'
 import { VERSION, PROTOCOL } from './version'
 
@@ -451,6 +452,9 @@ export class Watcher {
   // The relay tells a protocol-6 laptop that `turn` is accepted. Until then the phone uses its
   // fallback, so a new client against an old relay never leaves unacked messages in the outbox.
   relayProtocol = 0
+  // A successful sync response without `relay_protocol` is an old relay too. Distinguish that
+  // from "no response yet", where progress messages must still be queued for a possible new relay.
+  relayHandshake = false
   perms = new Map<string, { session: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
   // Does origin/main contain a commit this checkout does not? Only then is an update useful:
   // local commits on top are not a "new version", and a source install has no git to update from.
@@ -477,13 +481,11 @@ export class Watcher {
   // Overridable so tests exercise checks and updates without a real repository.
   git = async (args: string[]) => {
     const p = Bun.spawn(['git', '-C', this.updateDir, ...args], { stdout: 'pipe', stderr: 'pipe' })
-    const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()])
-    return { code, out }
+    const [code, out, err] = await Promise.all([
+      p.exited, new Response(p.stdout).text(), new Response(p.stderr).text(),
+    ])
+    return { code, out, err }
   }
-
-  // The pull itself is synchronous on purpose: an update must finish before the restart.
-  gitSync = (args: string[]) =>
-    Bun.spawnSync(['git', '-C', this.updateDir, ...args], { stdout: 'pipe', stderr: 'pipe' })
 
   // Restarts into the pulled checkout. Overridable so tests never launch a second watcher.
   restart = () => {
@@ -499,6 +501,9 @@ export class Watcher {
   away: boolean
   home: string // where user-level skills and commands live (tests pass a temp directory)
   perchHome: string // Perch state: start config, logs, and launcher keys (PERCH_HOME)
+  // Agent config roots (CODEX_HOME, CLAUDE_CONFIG_DIR). Defaults to process.env; tests inject an
+  // isolated environment so a suite never writes the developer's real agent configuration.
+  env: Record<string, string | undefined>
   onOutbox = () => {}
   // Direct endpoint state. The listener is absent unless direct is enabled.
   directPort?: number
@@ -527,6 +532,18 @@ export class Watcher {
   // while, since a busy agent only submits queued input at its next tool call.
   // ponytail: in memory, so a watcher restart can mirror one typed prompt back
   typed: { text: string; at: number; session?: string }[] = []
+  // Desktop prompts may sit in the app's queue for minutes (Codex) or until the conversation is
+  // opened. Their echo correlation is persisted so a watcher restart cannot turn one prompt into
+  // two bubbles. Keyed by session, FIFO per session, one row consumed per prompt hook.
+  desktopEchoTtlMs = 7 * 24 * 3600_000
+  // One delivery worker per desktop session. It claims and submits one row at a time, so prompt
+  // order is the inbox order even when two flushes race, and a Home toggle is honored between
+  // messages rather than after a whole batch.
+  desktopWorkers = new Map<string, Promise<void>>()
+  // Runtime sidecar health, keyed by agent id. Config-level availability is synchronous; the
+  // bridge itself answers /health asynchronously. Unknown is treated as unavailable until proven.
+  desktopHealth = new Map<string, { ok: boolean; at: number; checking: boolean }>()
+  desktopHealthTtlMs = 5_000
   // Prompts the agent's own prompt hook confirmed (for agents whose transcript lags).
   confirmed: { session: string; text: string; at: number }[] = []
   // The user prompt that started each session's current turn. Agents whose prompt hook fires again
@@ -594,14 +611,19 @@ export class Watcher {
   startTimes: number[] = []
   pendingStarts = new Map<string, PendingStart>()
 
-  constructor(path: string, opts: { home?: string; perchHome?: string; hasRelayConfig?: boolean } = {}) {
+  constructor(path: string, opts: { home?: string; perchHome?: string; hasRelayConfig?: boolean; env?: Record<string, string | undefined> } = {}) {
     this.db = new Database(path)
     this.home = opts.home ?? process.env.HOME ?? homedir()
     this.perchHome = opts.perchHome ?? opts.home ?? HOME
+    this.env = opts.env ?? process.env
     this.hasRelayConfig = opts.hasRelayConfig ?? true
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
+      create table if not exists desktop_echoes (
+        seq integer primary key autoincrement, session_id text not null, text text not null,
+        phone_msg_id text, created integer not null, consumed integer not null default 0);
+      create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
       create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
@@ -675,28 +697,50 @@ export class Watcher {
     this.db.run('insert or replace into kv values (?, ?)', [k, v])
   }
 
-  emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false) {
-    if (!this.hasRelayConfig && this.localPhones().length === 0) return
-    const m: Msg = {
+  private message(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false): Msg {
+    return {
       id: randomUUID(), type, session_id, body, ts: new Date().toISOString(),
       ...(notify ? { notify: true } : {}),
       ...(to?.length ? { to } : {}),
       ...(snapshot ? { snapshot: true } : {}),
       ...(partial ? { partial: true } : {}),
     }
-    this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)', [m.id, JSON.stringify(m), Date.now()])
+  }
+
+  /// Writes a prepared message to the outbox. `relay_acked` marks rows the relay must not be sent
+  /// (an old relay drops the type without acknowledging it, which would retry forever); direct
+  /// phones still read them from the same table.
+  private storeMessage(m: Msg, relayAcked = false) {
+    this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, ?, ?)',
+      [m.id, JSON.stringify(m), relayAcked ? 1 : 0, Date.now()])
     this.onOutbox()
     for (const wake of [...this.directWaiters]) wake()
+  }
+
+  emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false) {
+    if (!this.hasRelayConfig && this.localPhones().length === 0) return
+    this.storeMessage(this.message(type, session_id, body, notify, to, snapshot, partial))
+  }
+
+  /// Whether `update_progress` can go to the relay. Protocol 6 acknowledges it; a relay from
+  /// before that drops the row without acknowledging, leaving it to retry forever. Until the
+  /// handshake completes the message is still queued (it may be a new relay); after it, an older
+  /// relay gets the row marked relay-acked so only directly paired phones receive it.
+  private relayTakesProgress(): boolean {
+    return !this.hasRelayConfig || !this.relayHandshake || this.relayProtocol >= 6
   }
 
   /// Progress for a client update. The app keys by machine, so a CLI-driven update (which has no
   /// session) shows on the same card as a phone-driven one.
   emitUpdateProgress(phase: string, percent: number, session_id: string | null = null) {
-    this.emit('update_progress', session_id, {
+    // With no directly paired phone there is nowhere for an unsupported checkpoint to go.
+    if (!this.relayTakesProgress() && this.localPhones().length === 0) return
+    const m = this.message('update_progress', session_id, {
       machine: this.machine ?? hostname(),
       phase,
       percent: Math.max(0, Math.min(100, Math.round(percent))),
     })
+    this.storeMessage(m, !this.relayTakesProgress())
   }
 
   // The phone's live turn indicator is fed from here: the same set that gates typing also says
@@ -738,7 +782,7 @@ export class Watcher {
         machine: this.machine ?? hostname(),
         agent: s.agent ?? 'claude',
         agent_desktop: s.agent_desktop === 1,
-        can_receive_prompts: this.canReceivePrompts(s.agent, s.agent_desktop === 1),
+        ...this.capabilityBody(s.agent, s.agent_desktop === 1),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
@@ -875,7 +919,8 @@ export class Watcher {
     // request (a suggested next message), which must never become a card. A real prompt or tool
     // announces it through `announce()`.
     const announced = existing ? existing.announced === 1 : !agentDesktop
-    const canReceive = this.canReceivePrompts(agentName, agentDesktop) ? 1 : 0
+    const capability = this.capabilityBody(agentName, agentDesktop)
+    const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
         (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive)
@@ -885,7 +930,7 @@ export class Watcher {
     if (announced) {
       this.emit('session_start', session_id, {
         cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
-        can_receive_prompts: canReceive === 1,
+        ...capability,
       })
       this.refreshCommands(session_id, cwd, true)
     }
@@ -896,9 +941,70 @@ export class Watcher {
   /// PTY; a desktop session needs an adapter that can queue a prompt through the app itself.
   canReceivePrompts(agent: string | null, agentDesktop: boolean): boolean {
     if (!agentDesktop) return true
+    return this.desktopPromptStatus(agent).available
+  }
+
+  /// Config-level availability plus, for managed sidecars, a cached runtime health check. The
+  /// check never blocks: a stale or missing result starts a background probe and reports
+  /// unavailable until the bridge answers, then `refreshCapabilities` re-advertises the session.
+  desktopPromptStatus(agent: string | null): { available: boolean; reason?: string } {
     const adapter = getAdapter(agent)
-    return adapter?.sendDesktopPrompt != null &&
-      adapter.desktopPromptAvailable?.({ homeDir: this.home, perchHome: this.perchHome }) !== false
+    const opts = { homeDir: this.home, perchHome: this.perchHome }
+    if (!adapter?.sendDesktopPrompt) {
+      return { available: false, reason: 'This desktop app does not accept prompts from Perch.' }
+    }
+    if (adapter.desktopPromptAvailable?.(opts) === false) {
+      return {
+        available: false,
+        reason: adapter.desktopPromptUnavailableReason?.(opts) ?? 'Desktop prompt delivery is not available.',
+      }
+    }
+    if (!adapter.desktopPromptHealth) return { available: true }
+    const state = this.desktopHealth.get(adapter.id)
+    if (!state || Date.now() - state.at >= this.desktopHealthTtlMs) void this.probeDesktopHealth(adapter.id)
+    if (state?.ok) return { available: true }
+    return {
+      available: false,
+      reason: adapter.desktopPromptUnavailableReason?.(opts) ?? 'The desktop app is not ready for prompts.',
+    }
+  }
+
+  private async probeDesktopHealth(agent: string): Promise<void> {
+    const adapter = getAdapter(agent)
+    const health = adapter?.desktopPromptHealth
+    if (!adapter || !health) return
+    const previous = this.desktopHealth.get(agent)
+    if (previous?.checking) return
+    const opts = { homeDir: this.home, perchHome: this.perchHome }
+    if (adapter.desktopPromptAvailable?.(opts) === false) {
+      this.desktopHealth.set(agent, { ok: false, at: Date.now(), checking: false })
+      return
+    }
+    this.desktopHealth.set(agent, { ok: previous?.ok ?? false, at: previous?.at ?? 0, checking: true })
+    let ok = false
+    try { ok = await health(opts) } catch { ok = false }
+    this.desktopHealth.set(agent, { ok, at: Date.now(), checking: false })
+    if ((previous?.ok ?? false) !== ok) this.refreshCapabilities()
+  }
+
+  /// Refreshes sidecar health for every agent with a live desktop session. Called periodically so
+  /// a sidecar that starts, crashes or is disabled is reflected on the phone without a new hook.
+  async probeDesktopHealthAll(): Promise<void> {
+    const rows = this.db.query(
+      `select distinct agent from sessions where ended = 0 and agent_desktop = 1`,
+    ).all() as { agent: string | null }[]
+    for (const r of rows) {
+      if (getAdapter(r.agent)?.desktopPromptHealth) await this.probeDesktopHealth(r.agent ?? '')
+    }
+  }
+
+  private capabilityBody(agent: string | null, desktop: boolean): { can_receive_prompts: boolean; can_receive_reason?: string } {
+    if (!desktop) return { can_receive_prompts: true }
+    const status = this.desktopPromptStatus(agent)
+    return {
+      can_receive_prompts: status.available,
+      ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
+    }
   }
 
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
@@ -907,11 +1013,11 @@ export class Watcher {
     const row = this.db.query('select cwd, agent, agent_desktop, announced from sessions where id = ?')
       .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number } | null
     if (!row || row.announced === 1) return
-    const canReceive = this.canReceivePrompts(row.agent, row.agent_desktop === 1) ? 1 : 0
-    this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [canReceive, session_id])
+    const capability = this.capabilityBody(row.agent, row.agent_desktop === 1)
+    this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [capability.can_receive_prompts ? 1 : 0, session_id])
     this.emit('session_start', session_id, {
       cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude', agent_desktop: row.agent_desktop === 1,
-      can_receive_prompts: canReceive === 1,
+      ...capability,
     })
     this.refreshCommands(session_id, row.cwd, true)
   }
@@ -925,13 +1031,17 @@ export class Watcher {
         where ended = 0 and announced = 1 and agent_desktop = 1`,
     ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null }[]
     for (const r of rows) {
-      const canReceive = this.canReceivePrompts(r.agent, true) ? 1 : 0
+      const capability = this.capabilityBody(r.agent, true)
+      const canReceive = capability.can_receive_prompts ? 1 : 0
       if (r.can_receive === canReceive) continue
       this.db.run('update sessions set can_receive = ? where id = ?', [canReceive, r.id])
       this.emit('session_start', r.id, {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'claude',
-        agent_desktop: true, can_receive_prompts: canReceive === 1,
+        agent_desktop: true, ...capability,
       })
+      // A sidecar that just became healthy must not leave prompts queued until an unrelated
+      // presence or hook event. The worker itself re-checks the gate and health.
+      if (canReceive === 1) void this.flushDesktop(r.id, r.agent, false)
     }
   }
 
@@ -1089,6 +1199,48 @@ export class Watcher {
     })
   }
 
+  private pruneDesktopEchoes(now = Date.now()) {
+    this.db.run('delete from desktop_echoes where created < ?', [now - this.desktopEchoTtlMs])
+  }
+
+  private forgetDesktopEcho(phoneMsgId: string) {
+    this.db.run('delete from desktop_echoes where phone_msg_id = ? and consumed = 0', [phoneMsgId])
+  }
+
+  /// The oldest unconsumed echoed prompt for this conversation, or undefined when the hook was
+  /// not an echo. Matching mirrors the CLI `typed` list: exact text or the same text after the
+  /// agent's USER_REQUEST markers and whitespace are removed.
+  private findDesktopEcho(session: string, text: string): { seq: number; phoneMsgId: string | null } | undefined {
+    this.pruneDesktopEchoes()
+    const clean = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
+    const rows = this.db.query(
+      `select seq, text, phone_msg_id from desktop_echoes
+        where session_id = ? and consumed = 0 order by seq`,
+    ).all(session) as { seq: number; text: string; phone_msg_id: string | null }[]
+    const wanted = clean(text)
+    const hit = rows.find((r) => r.text === text || clean(r.text) === wanted)
+    return hit ? { seq: hit.seq, phoneMsgId: hit.phone_msg_id } : undefined
+  }
+
+  /// Marks the echo consumed and records the `submitted` acknowledgment atomically. If the phone
+  /// message id predates the correlation column, only the consumption is recorded.
+  private consumeDesktopEcho(session: string, hit: { seq: number; phoneMsgId: string | null }) {
+    const ack = hit.phoneMsgId && (this.hasRelayConfig || this.localPhones().length > 0)
+      ? this.message('delivered', session, { ids: [hit.phoneMsgId], stage: 'submitted' })
+      : null
+    this.db.transaction(() => {
+      this.db.run('update desktop_echoes set consumed = 1 where seq = ?', [hit.seq])
+      if (ack) {
+        this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)',
+          [ack.id, JSON.stringify(ack), Date.now()])
+      }
+    })()
+    if (ack) {
+      this.onOutbox()
+      for (const wake of [...this.directWaiters]) wake()
+    }
+  }
+
   // A prompt submitted in the terminal (UserPromptSubmit hook).
   userPrompt({ session_id, cwd, text, keys, transcript, agent, agent_desktop }: {
     session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null
@@ -1118,6 +1270,18 @@ export class Watcher {
       this.turnPrompt.set(session_id, { text, at: now })
       this.confirmed.push({ session: session_id, text, at: now })
       this.confirmed = this.confirmed.filter((c) => now - c.at < 60_000).slice(-50)
+      return
+    }
+    // Desktop prompts are acknowledged by the app's queue long before the agent consumes one.
+    // The persisted echo keeps that later hook from appearing as a second "typed at the computer"
+    // bubble, even after a watcher restart. Its phone message id also lets the app move that
+    // message from "waiting on the computer" to "reached the agent".
+    const desktopEcho = this.findDesktopEcho(session_id, text)
+    if (desktopEcho) {
+      this.turnPrompt.set(session_id, { text, at: now })
+      this.confirmed.push({ session: session_id, text, at: now })
+      this.confirmed = this.confirmed.filter((c) => now - c.at < 60_000).slice(-50)
+      this.consumeDesktopEcho(session_id, desktopEcho)
       return
     }
     // One user prompt per turn: later prompt hooks in the same turn are the agent invoking the
@@ -1476,7 +1640,7 @@ export class Watcher {
     }
     let warnings: string[] = []
     try {
-      warnings = ensureProjectTrust(agent as StartAgent, cwd, this.home).warnings
+      warnings = ensureProjectTrust(agent as StartAgent, cwd, this.home, this.env).warnings
     } catch (e) {
       return fail(`Could not prepare ${agent} trust for this folder: ${e instanceof Error ? e.message : String(e)}`)
     }
@@ -1554,6 +1718,64 @@ export class Watcher {
     this.emit('end_session_result', session_id, { ref, ok: true, ...(warning ? { warning } : {}) })
   }
 
+  /// A phone-triggered update. The pull is asynchronous and the progress checkpoint is emitted
+  /// before it starts, so a slow git process neither blocks the watcher's long-polls nor hides
+  /// the first phase from the phone. An update that is already current finishes with `ready`
+  /// instead of restarting for nothing.
+  private async updateFromPhone(s: string, m: Msg) {
+    let replied = false
+    const finish = (ok: boolean, extra: Record<string, unknown> = {}) => {
+      if (replied) return
+      replied = true
+      this.emit('update_result', s, { ref: m.id, ok, ...extra })
+    }
+    if (Date.now() - Number(this.get('last_update') ?? 0) < 5 * 60_000) {
+      return finish(false, { error: 'already updated recently' })
+    }
+    if (!existsSync(`${this.updateDir}/.git`)) {
+      this.emitUpdateProgress('failed', 100, s)
+      return finish(false, { error: 'this perch is not a git checkout; update it manually' })
+    }
+    const lock = acquireUpdateLock(this.perchHome)
+    if (!lock) return finish(false, { error: 'an update is already running' })
+    try {
+      this.emitUpdateProgress('pulling', 15, s)
+      const before = (await this.git(['rev-parse', 'HEAD'])).out.trim()
+      const pull = await this.git(['pull', '--ff-only'])
+      if (pull.code !== 0) {
+        const detail = (pull.err.trim().split('\n').pop() ?? '').slice(0, 200)
+        this.emitUpdateProgress('failed', 100, s)
+        return finish(false, { error: detail || 'git pull failed' })
+      }
+      const after = (await this.git(['rev-parse', 'HEAD'])).out.trim()
+      this.set('last_update', String(Date.now()))
+      if (before && after && before === after) {
+        this.emitUpdateProgress('ready', 100, s)
+        return finish(true, { up_to_date: true })
+      }
+      // The new watcher announces the remaining phases when it boots.
+      this.set('update_pending', String(Date.now()))
+      this.emitUpdateProgress('pulled', 60, s)
+      this.emitUpdateProgress('restarting', 75, s)
+      // This watcher still runs the old modules; restart into the pulled checkout. The result
+      // above is already in the outbox, so the next watcher delivers it.
+      finish(true)
+      lock.release() // do not make the new watcher wait behind the process it replaces
+      try {
+        this.restart()
+      } catch (e) {
+        this.set('update_pending', '0')
+        this.emitUpdateProgress('failed', 100, s)
+        console.error(new Date().toISOString(), 'update restart failed:', (e as Error).message)
+      }
+    } catch (e) {
+      this.emitUpdateProgress('failed', 100, s)
+      finish(false, { error: e instanceof Error ? e.message : String(e) })
+    } finally {
+      lock.release()
+    }
+  }
+
   // ---- called for every message from the phone (via server sync, or `perch send`) ----
 
   receive(m: Msg) {
@@ -1611,28 +1833,7 @@ export class Watcher {
             reply(true, { check: true, ...update })
           })
         }
-        if (Date.now() - Number(this.get('last_update') ?? 0) < 5 * 60_000) return reply(false, { error: 'already updated recently' })
-        if (!existsSync(`${this.updateDir}/.git`)) {
-          this.emitUpdateProgress('failed', 100, s)
-          return reply(false, { error: 'this perch is not a git checkout; update it manually' })
-        }
-        this.emitUpdateProgress('pulling', 15, s)
-        const pull = this.gitSync(['pull', '--ff-only'])
-        if (pull.exitCode !== 0) {
-          const detail = (pull.stderr.toString().trim().split('\n').pop() ?? '').slice(0, 200)
-          this.emitUpdateProgress('failed', 100, s)
-          return reply(false, { error: detail || 'git pull failed' })
-        }
-        this.set('last_update', String(Date.now()))
-        // The new watcher announces the remaining phases when it boots.
-        this.set('update_pending', String(Date.now()))
-        this.emitUpdateProgress('pulled', 60, s)
-        this.emitUpdateProgress('restarting', 75, s)
-        reply(true)
-        // This watcher still runs the old modules; restart into the pulled checkout. The result
-        // above is already in the outbox, so the next watcher delivers it.
-        this.restart()
-        return
+        return void this.updateFromPhone(s, m)
       }
       case 'interrupt':
         return void this.type(s, ['\x1b']).then((ok) => {
@@ -1911,83 +2112,211 @@ export class Watcher {
     this.emit('delivered', session, { ids })
   }
 
-  // Desktop delivery: hand each queued prompt to the app's own queue, in order. The queue command
-  // succeeding is the acknowledgment; the agent may consume it seconds or minutes later, and its
-  // normal prompt hook confirms the turn. The pre-recorded `typed` echo keeps that hook from
-  // duplicating the bubble on the phone.
-  private async flushDesktop(session: string, agent: string | null, ended: boolean) {
-    if (!this.canDrive(session)) return // Home mode or an open approval: keep waiting
-    const rows = this.db.query(`select id, body from inbox where session_id = ? and state = 'queued' order by rowid`)
-      .all(session) as { id: string; body: string }[]
-    if (!rows.length) return
+  /// Commits an inbox transition and its outbox acknowledgments in one SQLite transaction, so a
+  /// crash cannot leave a message marked delivered without telling the phone (or the reverse).
+  /// `relay_acked` stays 0: these are ordinary up messages every relay version forwards.
+  private commitDelivery(
+    session: string,
+    ids: string[],
+    state: string,
+    acks: { type: string; body: any; to?: string[]; notify?: boolean }[],
+  ) {
+    if (!ids.length) return
+    const messages = (this.hasRelayConfig || this.localPhones().length > 0)
+      ? acks.map((a) => this.message(a.type, session, a.body, a.notify === true, a.to))
+      : []
+    this.db.transaction(() => {
+      this.db.run(
+        `update inbox set state = ? where id in (${ids.map(() => '?').join()})`,
+        [state, ...ids],
+      )
+      for (const m of messages) {
+        this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)',
+          [m.id, JSON.stringify(m), Date.now()])
+      }
+    })()
+    if (messages.length) {
+      this.onOutbox()
+      for (const wake of [...this.directWaiters]) wake()
+    }
+  }
+
+  /// Fails every still-queued message for a session. Used for terminal conditions (the session
+  /// ended or the app cannot accept prompts at all), never for a temporary Home/approval gate.
+  private failQueuedDesktop(session: string, error: string) {
+    const rows = this.db.query(
+      `select id from inbox where session_id = ? and state = 'queued' order by rowid`,
+    ).all(session) as { id: string }[]
     const ids = rows.map((r) => r.id)
-    const markAll = (state: string) =>
-      this.db.run(`update inbox set state = ? where id in (${ids.map(() => '?').join()})`, [state, ...ids])
-    if (ended) {
-      markAll('failed')
-      this.emit('delivery_failed', session, { ids, error: 'session ended' }, this.away)
-      return
-    }
-    const adapter = getAdapter(agent)
-    const send = adapter?.sendDesktopPrompt
-    if (!send) {
-      markAll('failed')
-      this.emit('delivery_failed', session, {
-        ids, error: 'this desktop app does not accept prompts from Perch',
-      }, this.away)
-      return
-    }
-    markAll('typing') // claim synchronously so a concurrent flush cannot queue these twice
-    const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as
-      { cwd: string | null } | null)?.cwd ?? null
-    const capable = (this.phones() ?? []).filter((p) => p.phone_echo === 1 || p.phone_echo === true)
-    const to = capable.map((p) => p.pubkey)
-    const delivered: string[] = []
-    const failed: string[] = []
-    let error = ''
-    for (const r of rows) {
+    if (!ids.length) return
+    this.commitDelivery(session, ids, 'failed', [
+      { type: 'delivery_failed', body: { ids, error }, notify: this.away },
+    ])
+  }
+
+  /// Starts (or joins) the single delivery worker for a desktop session. The promise resolves
+  /// after the worker has drained every message it can currently deliver; a second `flush` joins
+  /// the running worker instead of racing it.
+  private flushDesktop(session: string, _agent: string | null, _ended: boolean): Promise<void> {
+    const running = this.desktopWorkers.get(session)
+    if (running) return running
+    let startHead = 0
+    try {
+      startHead = (this.db.query(
+        `select coalesce(max(rowid), 0) h from inbox where session_id = ?`,
+      ).get(session) as { h: number }).h
+    } catch {}
+    const tracked = this.runDesktopWorker(session)
+      .catch((e) => {
+        // A closed database is a simulated/real shutdown: the claimed row stays durable and the
+        // next watcher reports it as uncertain.
+        if (!/closed|not open/i.test(String(e))) {
+          console.error(new Date().toISOString(), `desktop delivery worker ${session} stopped:`, e)
+        }
+      })
+      .finally(() => {
+        this.desktopWorkers.delete(session)
+        this.kickQueuedDesktop(session, startHead)
+      })
+    this.desktopWorkers.set(session, tracked)
+    return tracked
+  }
+
+  /// A message can arrive between the worker's last empty query and its map entry being removed.
+  /// Re-check only for rows that arrived during this worker and only when the gate is open: a
+  /// Home/approval/health gate must not spin a fresh worker every microtask. Other triggers
+  /// (presence, approvals, capability recovery) restart delivery when the gate opens.
+  private kickQueuedDesktop(session: string, sinceRowid: number) {
+    try {
+      const row = this.db.query(
+        `select 1 from inbox where session_id = ? and state = 'queued' and rowid > ? limit 1`,
+      ).get(session, sinceRowid)
+      if (row && this.canDrive(session)) void this.flushDesktop(session, null, false)
+    } catch { /* database closed */ }
+  }
+
+  private async runDesktopWorker(session: string): Promise<void> {
+    for (;;) {
+      const row = this.db.query(
+        `select id, body from inbox where session_id = ? and state = 'queued' order by rowid limit 1`,
+      ).get(session) as { id: string; body: string } | null
+      if (!row) return
+      const info = this.db.query(
+        'select agent, agent_desktop, ended, cwd from sessions where id = ?',
+      ).get(session) as { agent: string | null; agent_desktop: number; ended: number; cwd: string | null } | null
+      if (!info || info.agent_desktop !== 1) {
+        this.failQueuedDesktop(session, 'session ended')
+        return
+      }
+      if (info.ended === 1) {
+        this.failQueuedDesktop(session, 'session ended')
+        return
+      }
+      // Re-checked before every single submission: Home, an approval, a dialog or a terminal sheet
+      // must stop the queue between messages, not after a whole batch.
+      if (!this.canDrive(session)) return
+      const adapter = getAdapter(info.agent)
+      const send = adapter?.sendDesktopPrompt
+      const opts = { homeDir: this.home, perchHome: this.perchHome }
+      if (!adapter || !send) {
+        this.failQueuedDesktop(session, 'this desktop app does not accept prompts from Perch')
+        return
+      }
+      // Explicit disablement (or a missing sidecar/CLI) is terminal; a sidecar that is merely not
+      // running is temporary and keeps the message queued until it starts.
+      if (adapter.desktopPromptAvailable?.(opts) === false) {
+        this.failQueuedDesktop(session,
+          adapter.desktopPromptUnavailableReason?.(opts) ?? 'this desktop app does not accept prompts from Perch')
+        return
+      }
+      if (adapter.desktopPromptHealth && !(await this.desktopHealthNow(info.agent))) return
+
       let text = ''
-      try { text = String(JSON.parse(r.body).text ?? '') } catch {}
-      if (!text) { failed.push(r.id); continue }
-      const echo = { text, at: Date.now(), session }
-      this.typed.push(echo)
-      if (this.typed.length > 20) this.typed.shift()
+      try { text = String(JSON.parse(row.body).text ?? '') } catch {}
+      if (!text) {
+        this.commitDelivery(session, [row.id], 'failed', [
+          { type: 'delivery_failed', body: { ids: [row.id], error: 'The message is empty.' }, notify: this.away },
+        ])
+        continue
+      }
+      // Exactly one row is claimed, and its echo correlation is written in the same transaction.
+      // A crash after this point leaves one ambiguous row (never a whole batch) whose late hook
+      // can still be suppressed; the rows behind it stay queued and survive the restart.
+      const now = Date.now()
+      const claimed = this.db.transaction(() => {
+        const changes = this.db.run(
+          `update inbox set state = 'submitting' where id = ? and state = 'queued'`,
+          [row.id],
+        ).changes
+        if (changes) {
+          this.pruneDesktopEchoes(now)
+          this.db.run(
+            'insert into desktop_echoes (session_id, text, phone_msg_id, created, consumed) values (?, ?, ?, ?, 0)',
+            [session, text, row.id, now],
+          )
+        }
+        return changes
+      })()
+      if (!claimed) continue
       let res: { ok: boolean; error?: string }
       try {
         res = await send({
-          sessionId: session, text, ...(cwd ? { cwd } : {}),
+          sessionId: session, text, ...(info.cwd ? { cwd: info.cwd } : {}),
           homeDir: this.home, perchHome: this.perchHome,
         })
       } catch (e) {
         res = { ok: false, error: e instanceof Error ? e.message : String(e) }
       }
       if (!res.ok) {
-        const i = this.typed.indexOf(echo)
-        if (i >= 0) this.typed.splice(i, 1) // no hook will arrive for this one
-        failed.push(r.id)
-        if (!error && res.error) error = res.error
+        this.forgetDesktopEcho(row.id) // no hook will arrive for this one
+        this.commitDelivery(session, [row.id], 'failed', [
+          { type: 'delivery_failed', body: { ids: [row.id], error: res.error || 'the desktop app did not accept the message' }, notify: this.away },
+        ])
         continue
       }
-      this.db.run(`update inbox set state = 'delivered' where id = ?`, [r.id])
-      delivered.push(r.id)
+      // Accepted by the app is not consumed by the agent. The first acknowledgment says the
+      // prompt is safe on the computer; the prompt hook later moves it to `submitted`.
+      const capable = (this.phones() ?? []).filter((p) => p.phone_echo === 1 || p.phone_echo === true)
+      const acks: { type: string; body: any; to?: string[]; notify?: boolean }[] = [
+        { type: 'delivered', body: { ids: [row.id], stage: 'queued' } },
+      ]
       // Same echo suppression as typed prompts: phones that dedupe their own bubble still get the
       // canonical laptop-side prompt, and other phones see who sent it.
-      if (to.length) this.emit('user_prompt', session, { cwd, text, phone_msg_id: r.id }, false, to)
+      if (capable.length) {
+        acks.push({
+          type: 'user_prompt', to: capable.map((p) => p.pubkey),
+          body: { cwd: info.cwd, text, phone_msg_id: row.id },
+        })
+      }
+      this.commitDelivery(session, [row.id], 'delivered', acks)
     }
-    if (failed.length) {
-      this.emit('delivery_failed', session, {
-        ids: failed, error: error || 'the desktop app did not accept the message',
-      }, this.away)
-    }
-    if (delivered.length) this.emit('delivered', session, { ids: delivered })
   }
 
-  /// A watcher restart during a desktop send leaves rows claimed as `typing`. The app may or may
-  /// not have received them, so fail them visibly instead of resending and risking a duplicate.
+  /// A cached health result, or a fresh probe with a short timeout. Used immediately before a
+  /// submission so a sidecar disabled after the capability was advertised cannot receive a prompt.
+  private async desktopHealthNow(agent: string | null): Promise<boolean> {
+    const adapter = getAdapter(agent)
+    const health = adapter?.desktopPromptHealth
+    if (!adapter || !health) return true
+    const cached = this.desktopHealth.get(adapter.id)
+    if (cached && !cached.checking && Date.now() - cached.at < this.desktopHealthTtlMs) return cached.ok
+    const opts = { homeDir: this.home, perchHome: this.perchHome }
+    let ok = false
+    try { ok = await health(opts) } catch { ok = false }
+    const changed = (cached?.ok ?? false) !== ok
+    this.desktopHealth.set(adapter.id, { ok, at: Date.now(), checking: false })
+    if (changed) this.refreshCapabilities()
+    return ok
+  }
+
+  /// A watcher restart during a desktop send leaves one row `submitting`. The app may or may not
+  /// have received it, so it is reported as uncertain and never resent automatically. Rows still
+  /// `queued` were never attempted and are safe to deliver; `typing` is the old batch claim.
   recoverDesktopDeliveries() {
+    this.pruneDesktopEchoes()
     const rows = this.db.query(
       `select i.id, i.session_id from inbox i join sessions s on s.id = i.session_id
-        where i.state = 'typing' and s.agent_desktop = 1`,
+        where i.state in ('typing', 'submitting') and s.agent_desktop = 1`,
     ).all() as { id: string; session_id: string }[]
     const bySession = new Map<string, string[]>()
     for (const r of rows) {
@@ -1996,13 +2325,11 @@ export class Watcher {
       bySession.set(r.session_id, list)
     }
     for (const [session, ids] of bySession) {
-      this.db.run(
-        `update inbox set state = 'failed' where id in (${ids.map(() => '?').join()})`,
-        ids,
-      )
-      this.emit('delivery_failed', session, {
-        ids, error: 'The laptop restarted while sending; this message may not have been delivered.',
-      }, this.away)
+      this.commitDelivery(session, ids, 'uncertain', [{
+        type: 'delivery_failed',
+        body: { ids, error: 'The laptop restarted while sending; this message may not have been delivered.', uncertain: true },
+        notify: this.away,
+      }])
     }
     // Messages still queued from before the restart have no ambiguity: deliver them, unless the
     // session is at Home with no other trigger coming.
@@ -2223,6 +2550,10 @@ export class Watcher {
 
   async sync(cfg: { server: string; token: string; machine?: string; device_id?: string }, keys: Keys) {
     this.hasRelayConfig = true
+    // A new sync target starts without a handshake; progress queued for a possible protocol-6
+    // relay must not be judged by the previous relay's protocol.
+    this.relayHandshake = false
+    this.relayProtocol = 0
     // The id can come from the pair response, the sync response, or (after an upgrade) the kv
     // store. It is only used for the new protocol fields; old relays never send it.
     this.machineId = cfg.device_id ?? this.machineId ?? this.get('device_id') ?? undefined
@@ -2240,6 +2571,12 @@ export class Watcher {
       const outbox: any[] = []
       for (const r of rawRows) {
         const m: Msg = JSON.parse(r.json)
+        // An old relay drops this type without acknowledging it; retrying would spin the sync
+        // loop forever. Direct phones still read the row from the outbox.
+        if (m.type === 'update_progress' && !this.relayTakesProgress()) {
+          this.db.run('update outbox set relay_acked = 1 where seq = ?', [r.seq])
+          continue
+        }
         if (m.to?.length && m.to.every((pk) => this.isLocalOnlyPhone(pk))) {
           this.db.run('update outbox set relay_acked = 1 where seq = ?', [r.seq])
           continue
@@ -2300,6 +2637,16 @@ export class Watcher {
           this.set('device_id', nextDeviceId)
         }
         const advertised = Number.isInteger(nextRelayProtocol) ? Number(nextRelayProtocol) : 0
+        this.relayHandshake = true
+        // A relay that answers without `relay_protocol` is older than the field itself. Stop
+        // retrying any progress checkpoints already in the outbox; they were transient.
+        if (advertised < 6) {
+          const swept = this.db.run(
+            `update outbox set relay_acked = 1
+              where relay_acked = 0 and json_extract(json, '$.type') = 'update_progress'`,
+          ).changes
+          if (swept) this.pruneOutbox()
+        }
         if (advertised !== this.relayProtocol) {
           const was = this.relayProtocol
           this.relayProtocol = advertised
@@ -3016,6 +3363,9 @@ if (launchedAsWatcher) {
   // A launcher can exit without a SessionEnd hook; notice dead sockets and idle desktop sessions.
   // The same pass picks up a newly installed sidecar or Codex CLI for already-announced chats.
   setInterval(() => { w.reconcile(); w.refreshCapabilities() }, 60_000)
+  // Sidecars start/stop with the desktop app. A short probe makes the composer appear or go
+  // read-only without waiting for a new hook, and never blocks a session.
+  setInterval(() => void w.probeDesktopHealthAll(), 5_000)
 
   const shutdown = () => {
     try { w.directService?.stop() } catch {}
@@ -3056,6 +3406,7 @@ if (launchedAsWatcher) {
     const refreshed = refreshInstalledHooks({
       homeDir: w.home,
       perchHome: w.perchHome,
+      env: w.env,
       bunPath: process.execPath,
       hookScriptPath: join(import.meta.dir, '..', 'hook.ts'),
       permissionTimeout,

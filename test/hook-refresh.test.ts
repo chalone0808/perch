@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { antigravityHooksInstalled, codexHooksInstalled } from '../src/adapters'
-import { antigravityConfigPath, antigravitySidecarDir, installAntigravitySidecar } from '../src/antigravity-sidecar'
+import {
+  antigravityConfigPath, antigravitySidecarDir, antigravitySidecarState, installAntigravitySidecar,
+} from '../src/antigravity-sidecar'
 import { refreshInstalledHooks } from '../src/hook-refresh'
 
 const hooksOpts = (home: string) => ({
@@ -12,6 +14,7 @@ const hooksOpts = (home: string) => ({
   bunPath: '/opt/bun',
   hookScriptPath: join(home, 'perch', 'hook.ts'),
   permissionTimeout: 60,
+  env: {},
 })
 
 const writeCodexHooks = (home: string) => {
@@ -48,7 +51,7 @@ describe('installed-hook refresh', () => {
     const home = mkdtempSync(join(tmpdir(), 'perch-refresh-'))
     try {
       writeCodexHooks(home)
-      expect(codexHooksInstalled(home)).toBe(true)
+      expect(codexHooksInstalled(home, {})).toBe(true)
       const opts = hooksOpts(home)
       expect(refreshInstalledHooks(opts)).toContain('codex')
       const cfg = JSON.parse(readFileSync(join(home, '.codex', 'hooks.json'), 'utf8'))
@@ -106,6 +109,32 @@ describe('installed-hook refresh', () => {
     } finally {
       rmSync(disabledHooks, { recursive: true, force: true })
       rmSync(disabledSidecar, { recursive: true, force: true })
+    }
+  })
+
+  test('an explicitly disabled sidecar stays disabled even without a manifest', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-refresh-'))
+    try {
+      writeAntigravityHooks(home)
+      mkdirSync(dirname(antigravityConfigPath(home)), { recursive: true })
+      writeFileSync(antigravityConfigPath(home), JSON.stringify({ sidecars: { perch: { enabled: false } } }))
+      expect(antigravitySidecarState(home)).toBe('disabled')
+      expect(refreshInstalledHooks(hooksOpts(home), { antigravityApp: home })).toEqual(['antigravity'])
+      expect(existsSync(antigravitySidecarDir(home))).toBe(false)
+      expect(JSON.parse(readFileSync(antigravityConfigPath(home), 'utf8')).sidecars.perch.enabled).toBe(false)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('installing an unchanged sidecar does not rewrite it', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-refresh-'))
+    try {
+      const opts = { homeDir: home, perchHome: join(home, '.perch'), bunPath: '/opt/bun' }
+      expect(installAntigravitySidecar(opts).changed).toBe(true)
+      expect(installAntigravitySidecar(opts).changed).toBe(false)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
     }
   })
 })

@@ -108,6 +108,7 @@ describe('codex adapter', () => {
         bunPath: '/opt/bun',
         hookScriptPath: '/opt/hook.ts',
         permissionTimeout: 600,
+        env: {},
       })
       expect(res1.changed).toBe(true)
       const installed = JSON.parse(readFileSync(hooksFile, 'utf8'))
@@ -125,11 +126,12 @@ describe('codex adapter', () => {
         bunPath: '/opt/bun',
         hookScriptPath: '/opt/hook.ts',
         permissionTimeout: 600,
+        env: {},
       })
       expect(res2.changed).toBe(false)
 
       // Uninstall preserves user hook
-      const un = codexAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch') })
+      const un = codexAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch'), env: {} })
       expect(un.removed).toBe(true)
       const after = JSON.parse(readFileSync(hooksFile, 'utf8'))
       expect(after.hooks.PreToolUse).toHaveLength(1)
@@ -137,6 +139,29 @@ describe('codex adapter', () => {
       expect(after.hooks.Legacy).toEqual({ keep: true })
       expect(after.hooks.SessionStart).toBeUndefined()
       expect(after.hooks.PostToolUse).toBeUndefined()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('honors a custom CODEX_HOME without touching ~/.codex', () => {
+    const home = mkdtempSync(join(tmpdir(), 'perch-codex-env-'))
+    try {
+      const custom = join(home, 'custom-codex')
+      const env = { CODEX_HOME: custom }
+      expect(codexHooksPath(home, env)).toBe(join(custom, 'hooks.json'))
+      codexAdapter.installHooks!({
+        homeDir: home,
+        perchHome: join(home, '.perch'),
+        bunPath: '/opt/bun',
+        hookScriptPath: '/opt/hook.ts',
+        permissionTimeout: 60,
+        env,
+      })
+      expect(existsSync(join(custom, 'hooks.json'))).toBe(true)
+      expect(existsSync(join(home, '.codex', 'hooks.json'))).toBe(false)
+      expect(codexAdapter.uninstallHooks!({ homeDir: home, perchHome: join(home, '.perch'), env }).removed).toBe(true)
+      expect(existsSync(join(home, '.codex'))).toBe(false)
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
@@ -421,7 +446,7 @@ describe('end-to-end hook.ts against Watcher', () => {
   async function startTestWatcher() {
     const dir = mkdtempSync(join(tmpdir(), 'perch-e2e-adapter-'))
     const sock = join(dir, 'watcher.sock')
-    const w = new Watcher(join(dir, 'perch.db'), { home: dir })
+    const w = new Watcher(join(dir, 'perch.db'), { home: dir, env: {} })
     const server = Bun.serve({
       unix: sock,
       fetch: async (req) => {
@@ -613,6 +638,7 @@ describe('phone-started launch args', () => {
       bunPath: '/opt/bun',
       hookScriptPath: '/opt/hook.ts',
       permissionTimeout: 600,
+      env: {},
       keysSock: join(home, 'keys.sock'),
       args: ['--model', 'x'],
       cwd: '/work',

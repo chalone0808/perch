@@ -109,7 +109,7 @@ describe('watcher start/end flow', () => {
     const root = temp('perch-root-')
     try {
       writeStartConfig(home, { enabled: true, root, agents: {} })
-      const w = new Watcher(':memory:', { home })
+      const w = new Watcher(':memory:', { home, env: {} })
       const child = new EventEmitter() as any
       child.pid = 4321
       w.spawnSession = () => child
@@ -143,7 +143,7 @@ describe('watcher start/end flow', () => {
     const root = temp('perch-root-')
     try {
       writeStartConfig(home, { enabled: true, root, agents: {} })
-      const w = new Watcher(':memory:', { home })
+      const w = new Watcher(':memory:', { home, env: {} })
       let captured: { agent: string; cwd: string; ref: string; prompt: string } | null = null
       w.spawnSession = (agent, cwd, ref, prompt = '') => {
         captured = { agent, cwd, ref, prompt }
@@ -181,7 +181,7 @@ describe('watcher start/end flow', () => {
   test('phone End ends a phone-owned session', async () => {
     const home = temp('perch-home-')
     try {
-      const w = new Watcher(':memory:', { home })
+      const w = new Watcher(':memory:', { home, env: {} })
       w.sessionStart({ session_id: 's1', cwd: '/x', keys: null, agent: 'claude' })
       w.db.run('update sessions set phone_owned = 1 where id = ?', ['s1'])
       w.away = false
@@ -192,7 +192,7 @@ describe('watcher start/end flow', () => {
   })
 
   test('a dead desktop anchor ends after a grace period; an alive one keeps the chat', () => {
-    const w = new Watcher(':memory:', { home: HOME })
+    const w = new Watcher(':memory:', { home: HOME, env: {} })
     w.sessionStart({
       session_id: 'desk', cwd: '/x', keys: null, agent: 'antigravity', agent_desktop: true,
       anchor: { pid: 99, started: 'today' },

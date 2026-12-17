@@ -71,6 +71,10 @@ export interface HookConfigOptions {
 export interface InstallHooksOptions extends HookConfigOptions {
   homeDir: string
   perchHome: string
+  /// Environment used to resolve agent config roots (for example `CODEX_HOME`). Defaults to
+  /// `process.env`; tests inject an empty or temporary environment so they never touch the
+  /// developer's real agent configuration.
+  env?: Record<string, string | undefined>
 }
 
 export interface LaunchSpecOptions extends InstallHooksOptions {
@@ -170,7 +174,7 @@ export interface AgentAdapter {
   installHooks?(opts: InstallHooksOptions): { configPath: string; changed: boolean }
 
   /** Remove only Perch's hook entries from the agent's config file. */
-  uninstallHooks?(opts: { homeDir: string; perchHome: string }): { configPath: string; removed: boolean }
+  uninstallHooks?(opts: { homeDir: string; perchHome: string; env?: Record<string, string | undefined> }): { configPath: string; removed: boolean }
 
   /** Install runtime support that hooks alone cannot provide (for example a sidecar). */
   installSidecar?(opts: InstallHooksOptions): { path: string; changed: boolean }
@@ -184,6 +188,17 @@ export interface AgentAdapter {
    * ignore this.
    */
   desktopPromptAvailable?(opts: { homeDir: string; perchHome: string }): boolean
+
+  /**
+   * Runtime availability, when configuration alone is not enough (a managed sidecar may be
+   * installed but not started). The watcher caches the result briefly and re-advertises the
+   * capability when it changes. Adapters without this are considered available when
+   * `desktopPromptAvailable` is true.
+   */
+  desktopPromptHealth?(opts: { homeDir: string; perchHome: string }): Promise<boolean>
+
+  /** A short, actionable explanation for why `desktopPromptAvailable` is false. */
+  desktopPromptUnavailableReason?(opts: { homeDir: string; perchHome: string }): string | null
 
   /**
    * Deliver a phone prompt into an existing desktop conversation. Success means the agent's own

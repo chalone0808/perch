@@ -25,7 +25,7 @@ export function refreshInstalledHooks(
 ): string[] {
   const refreshed: string[] = []
 
-  if (codexHooksInstalled(opts.homeDir)) {
+  if (codexHooksInstalled(opts.homeDir, opts.env)) {
     try {
       if (codexAdapter.installHooks?.(opts)) refreshed.push('codex')
     } catch (e) {

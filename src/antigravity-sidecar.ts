@@ -67,14 +67,51 @@ function setEnabled(homeDir: string, enabled: boolean): void {
 }
 
 export function antigravitySidecarInstalled(homeDir: string): boolean {
-  return existsSync(join(antigravitySidecarDir(homeDir), 'sidecar.json')) && sidecarEnabled(homeDir)
+  return antigravitySidecarState(homeDir) === 'enabled'
 }
 
 /// Whether the sidecar was never installed, installed and enabled, or deliberately disabled.
-/// An update refreshes the first two but must leave a user-disabled sidecar disabled.
+/// An update refreshes the first two but must leave a user-disabled sidecar disabled. Explicit
+/// disablement is authoritative even when the manifest is absent: a config written as
+/// `{ "sidecars": { "perch": { "enabled": false } } }` must never be flipped back on by a
+/// hook refresh that saw only the missing folder.
 export function antigravitySidecarState(homeDir: string): 'missing' | 'enabled' | 'disabled' {
+  try {
+    const config = readJson(antigravityConfigPath(homeDir))
+    // Explicit disablement wins even when a stale manifest is still on disk.
+    if (config.sidecars?.[ANTIGRAVITY_SIDECAR_ID]?.enabled === false) return 'disabled'
+  } catch { /* no config (or unreadable): fall back to the manifest */ }
   if (!existsSync(join(antigravitySidecarDir(homeDir), 'sidecar.json'))) return 'missing'
   return sidecarEnabled(homeDir) ? 'enabled' : 'disabled'
+}
+
+/// Whether the user explicitly switched the sidecar off in Antigravity's config. Unlike
+/// `antigravitySidecarState`, this is true even when a stale manifest is still on disk.
+export function antigravitySidecarDisabled(homeDir: string): boolean {
+  try {
+    const config = readJson(antigravityConfigPath(homeDir))
+    return config.sidecars?.[ANTIGRAVITY_SIDECAR_ID]?.enabled === false
+  } catch {
+    return false
+  }
+}
+
+/// Runtime availability: the manifest existing and being enabled only means Antigravity *will*
+/// launch the bridge. Ask the bridge itself before advertising prompts. A short timeout keeps
+/// this usable from watcher capability refreshes; callers cache it.
+export async function antigravitySidecarHealth(homeDir: string, timeoutMs = 700): Promise<boolean> {
+  if (antigravitySidecarState(homeDir) !== 'enabled') return false
+  try {
+    const res = await fetch('http://perch/health', {
+      unix: antigravitySidecarSocket(homeDir),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) return false
+    const body = await res.json().catch(() => null) as { ok?: boolean } | null
+    return body?.ok === true
+  } catch {
+    return false
+  }
 }
 
 function bridgeSource(): string {
@@ -104,10 +141,22 @@ export function installAntigravitySidecar(opts: {
     },
   }
   const serialized = JSON.stringify(manifest, null, 2) + '\n'
-  if (before !== serialized) writeFileSync(manifestPath, serialized)
-  writeFileSync(bridgePath, bridgeSource())
-  setEnabled(opts.homeDir, true)
-  return { path: dir, changed: before !== serialized }
+  let changed = before !== serialized
+  if (changed) writeFileSync(manifestPath, serialized)
+  const source = bridgeSource()
+  let previousSource = ''
+  try { previousSource = readFileSync(bridgePath, 'utf8') } catch {}
+  if (previousSource !== source) {
+    writeFileSync(bridgePath, source)
+    changed = true
+  }
+  // Rewriting config.json on every watcher boot churns the file (and can race Antigravity's own
+  // writes). Only write when the switch is not already on.
+  if (!sidecarEnabled(opts.homeDir)) {
+    setEnabled(opts.homeDir, true)
+    changed = true
+  }
+  return { path: dir, changed }
 }
 
 /// Removes the sidecar folder, its enable switch, and its socket/data. Other sidecars are untouched.

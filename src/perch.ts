@@ -20,6 +20,8 @@ import { HOME, SOCK, resetCursor, clearRelayKv, hasLocalPhones, readLocalConfig 
 import { Keys, fingerprint } from './e2e'
 import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
+import { acquireUpdateLock } from './update-lock'
+import { planUpdate } from './update-flow'
 import { TerminalScreen } from './screen'
 import { VERSION, PROTOCOL } from './version'
 import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, codexHooksHint, type AgentAdapter } from './adapters'
@@ -84,34 +86,56 @@ switch (cmd) {
     // Pull the latest client into this checkout, then reload what runs from it. The relay is a
     // separate install and updates from its own repository.
     const repo = REPO_ROOT
-    const git = (...a: string[]) => Bun.spawnSync(['git', '-C', repo, ...a], { stdout: 'pipe', stderr: 'pipe' })
-    // A `--source` install is a copied tree with no .git. Without this check, git can silently
-    // walk up to an unrelated parent repository and pull that instead.
-    const inside = git('rev-parse', '--is-inside-work-tree')
-    if (!existsSync(`${repo}/.git`) || inside.exitCode !== 0 || inside.stdout.toString().trim() !== 'true') {
-      console.error(`${repo} is not a git checkout; rerun the installer to update`)
+    // Git runs asynchronously: a slow fetch must not freeze the CLI, and the watcher keeps
+    // serving long-polls while a phone-triggered update is in progress.
+    const git = async (...a: string[]) => {
+      const p = Bun.spawn(['git', '-C', repo, ...a], { stdout: 'pipe', stderr: 'pipe' })
+      const [code, out, err] = await Promise.all([
+        p.exited, new Response(p.stdout).text(), new Response(p.stderr).text(),
+      ])
+      return { code, out, err }
+    }
+    const lock = acquireUpdateLock(HOME)
+    if (!lock) {
+      console.error('an update is already running')
       process.exit(1)
     }
-    await reportUpdate('pulling', 15)
-    const before = git('rev-parse', 'HEAD').stdout.toString().trim()
-    const pull = git('pull', '--ff-only')
-    if (pull.exitCode !== 0) {
-      await reportUpdate('failed', 100)
-      console.error(`git pull failed in ${repo}:\n${pull.stderr.toString().trim()}`)
-      process.exit(1)
+    try {
+      // A `--source` install is a copied tree with no .git. Without this check, git can silently
+      // walk up to an unrelated parent repository and pull that instead.
+      const inside = await git('rev-parse', '--is-inside-work-tree')
+      if (!existsSync(`${repo}/.git`) || inside.code !== 0 || inside.out.trim() !== 'true') {
+        await reportUpdate('failed', 100)
+        console.error(`${repo} is not a git checkout; rerun the installer to update`)
+        lock.release()
+        process.exit(1)
+      }
+      await reportUpdate('pulling', 15)
+      const before = (await git('rev-parse', 'HEAD')).out.trim()
+      const pull = await git('pull', '--ff-only')
+      if (pull.code !== 0) {
+        await reportUpdate('failed', 100)
+        console.error(`git pull failed in ${repo}:\n${pull.err.trim()}`)
+        lock.release()
+        process.exit(1)
+      }
+      const after = (await git('rev-parse', 'HEAD')).out.trim()
+      if (before && before === after) {
+        console.log('already up to date')
+        for (const checkpoint of planUpdate({ before, after, changed: [], hasWatcher: existsSync(SOCK) }).phases) {
+          await reportUpdate(checkpoint.phase, checkpoint.percent)
+        }
+        break
+      }
+      const changed = (await git('diff', '--name-only', before, after)).out.split('\n')
+      console.log((await git('log', '--oneline', `${before}..${after}`)).out.trim())
+      const plan = planUpdate({ before, after, changed, hasWatcher: existsSync(SOCK) })
+      for (const checkpoint of plan.phases) await reportUpdate(checkpoint.phase, checkpoint.percent)
+      if (plan.restart && !(await restartWatcher())) await reportUpdate('failed', 100)
+      console.log('running agent sessions pick up hook changes when restarted')
+    } finally {
+      lock.release()
     }
-    const after = git('rev-parse', 'HEAD').stdout.toString().trim()
-    if (before === after) { console.log('already up to date'); break }
-    const changed = git('diff', '--name-only', before, after).stdout.toString().split('\n')
-    console.log(git('log', '--oneline', `${before}..${after}`).stdout.toString().trim())
-    await reportUpdate('pulled', 60)
-    if (changed.some((f) => f.endsWith('.ts')) && existsSync(SOCK)) {
-      await reportUpdate('restarting', 75)
-      await restartWatcher()
-    } else {
-      await reportUpdate('ready', 100)
-    }
-    console.log('running agent sessions pick up hook changes when restarted')
     break
   }
   case 'status':

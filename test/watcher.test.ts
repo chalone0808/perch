@@ -1,9 +1,12 @@
 import { test, expect } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../src/watcher'
-import { resetCodexQueueCache } from '../src/adapters'
+import { antigravityAdapter, codexAdapter, resetCodexQueueCache } from '../src/adapters'
+import {
+  antigravityConfigPath, antigravitySidecarDir, antigravitySidecarSocket, installAntigravitySidecar,
+} from '../src/antigravity-sidecar'
 import { Keys, fingerprint } from '../src/e2e'
 import { VERSION, PROTOCOL } from '../src/version'
 
@@ -380,13 +383,16 @@ test('desktop prompts are queued through the adapter in order, never typed', asy
       await settle()
       expect(existsSync(log)).toBe(false) // Home: the queue waits
       w.receive(msg('presence', { away: true }, null as any))
-      expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+      expect(await waitFor(() =>
+        out(w).filter((m) => m.type === 'delivered').flatMap((m) => m.body.ids).length === 2,
+      )).toBe(true)
       const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
       expect(calls).toEqual([
         ['queue', '--thread=cx-desk', '--message=one'],
         ['queue', '--thread=cx-desk', '--message=two\nlines'],
       ])
-      expect(out(w).find((m) => m.type === 'delivered')?.body.ids).toHaveLength(2)
+      const deliveredIds = out(w).filter((m) => m.type === 'delivered').flatMap((m) => m.body.ids)
+      expect(deliveredIds).toHaveLength(2) // one acknowledgment per submitted message
       // A second flush (a hook firing again, a phone retry) must not queue anything twice.
       await w.flush('cx-desk')
       expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2)
@@ -534,12 +540,528 @@ test('a restart during a desktop send fails it but delivers still-queued message
       const failed = out(w).find((m) => m.type === 'delivery_failed')
       expect(failed?.body.ids).toEqual(['inflight'])
       expect(failed?.body.error).toContain('restarted')
-      expect((w.db.query('select state from inbox where id = ?').get('inflight') as { state: string }).state).toBe('failed')
+      expect((w.db.query('select state from inbox where id = ?').get('inflight') as { state: string }).state).toBe('uncertain')
       expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
       expect(JSON.parse(readFileSync(log, 'utf8').trim()))
         .toEqual(['queue', '--thread=cx-desk', '--message=resume'])
     })
   } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const inboxState = (w: Watcher, id: string) =>
+  (w.db.query('select state from inbox where id = ?').get(id) as { state: string } | null)?.state
+const deliveredIds = (w: Watcher) =>
+  out(w).filter((m) => m.type === 'delivered').flatMap((m) => m.body.ids as string[])
+
+const desktopSession = (w: Watcher, id = 'cx-desk', agent = 'codex') => {
+  w.sessionStart({ session_id: id, cwd: '/work', keys: null, agent, agent_desktop: true })
+  w.userPrompt({ session_id: id, cwd: '/work', text: 'existing', keys: null, agent, agent_desktop: true })
+  w.away = true
+}
+
+test('desktop delivery serializes one prompt at a time per session and acknowledges in order', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-serial-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseA!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseA = resolve })
+  codexAdapter.sendDesktopPrompt = async ({ text }) => {
+    calls.push(`start ${text}`)
+    if (text === 'A') await blocked
+    calls.push(`done ${text}`)
+    return { ok: true }
+  }
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'A' }, 'cx-desk', 'A-id'))
+    w.receive(msg('prompt', { text: 'B' }, 'cx-desk', 'B-id'))
+    expect(await waitFor(() => calls.includes('start A'))).toBe(true)
+    await Bun.sleep(20)
+    expect(calls).toEqual(['start A']) // B must not start while A is in flight
+    releaseA()
+    expect(await waitFor(() => inboxState(w, 'B-id') === 'delivered')).toBe(true)
+    expect(calls).toEqual(['start A', 'done A', 'start B', 'done B'])
+    expect(deliveredIds(w)).toEqual(['A-id', 'B-id'])
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('switching Home mid-send leaves the next desktop prompt queued', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-home-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseA!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseA = resolve })
+  codexAdapter.sendDesktopPrompt = async ({ text }) => {
+    calls.push(text)
+    if (text === 'A') await blocked
+    return { ok: true }
+  }
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'A' }, 'cx-desk', 'A-id'))
+    w.receive(msg('prompt', { text: 'B' }, 'cx-desk', 'B-id'))
+    expect(await waitFor(() => calls.includes('A'))).toBe(true)
+    w.receive(msg('presence', { away: false }, null as any))
+    releaseA()
+    expect(await waitFor(() => inboxState(w, 'A-id') === 'delivered')).toBe(true)
+    await Bun.sleep(30)
+    expect(calls).toEqual(['A']) // B waited for the next Away
+    expect(inboxState(w, 'B-id')).toBe('queued')
+    w.receive(msg('presence', { away: true }, null as any))
+    expect(await waitFor(() => inboxState(w, 'B-id') === 'delivered')).toBe(true)
+    expect(calls).toEqual(['A', 'B'])
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an approval opened mid-send leaves the next desktop prompt queued', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-approval-mid-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseA!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseA = resolve })
+  codexAdapter.sendDesktopPrompt = async ({ text }) => {
+    calls.push(text)
+    if (text === 'A') await blocked
+    return { ok: true }
+  }
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'A' }, 'cx-desk', 'A-id'))
+    w.receive(msg('prompt', { text: 'B' }, 'cx-desk', 'B-id'))
+    expect(await waitFor(() => calls.includes('A'))).toBe(true)
+    w.db.run(
+      'insert into pending_perms (id, session_id, tool, input, created, last_poll) values (?, ?, ?, ?, ?, ?)',
+      ['perm-mid', 'cx-desk', 'Bash', '{}', Date.now(), Date.now()],
+    )
+    releaseA()
+    expect(await waitFor(() => inboxState(w, 'A-id') === 'delivered')).toBe(true)
+    await Bun.sleep(30)
+    expect(calls).toEqual(['A'])
+    expect(inboxState(w, 'B-id')).toBe('queued')
+    w.db.run('update pending_perms set decision = ? where id = ?', ['{"behavior":"allow"}', 'perm-mid'])
+    await w.flush('cx-desk') // the approval resolver/finish path frees the gate
+    expect(await waitFor(() => inboxState(w, 'B-id') === 'delivered')).toBe(true)
+    expect(calls).toEqual(['A', 'B'])
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ending the session mid-send fails the remaining desktop prompts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-end-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseA!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseA = resolve })
+  codexAdapter.sendDesktopPrompt = async ({ text }) => {
+    calls.push(text)
+    if (text === 'A') await blocked
+    return { ok: true }
+  }
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'A' }, 'cx-desk', 'A-id'))
+    w.receive(msg('prompt', { text: 'B' }, 'cx-desk', 'B-id'))
+    expect(await waitFor(() => calls.includes('A'))).toBe(true)
+    w.db.run(`update sessions set ended = 1 where id = 'cx-desk'`)
+    releaseA()
+    expect(await waitFor(() => inboxState(w, 'B-id') === 'failed')).toBe(true)
+    expect(calls).toEqual(['A'])
+    expect(out(w).find((m) => m.type === 'delivery_failed')?.body.ids).toEqual(['B-id'])
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('different desktop sessions deliver concurrently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-parallel-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseA!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseA = resolve })
+  codexAdapter.sendDesktopPrompt = async ({ text }) => {
+    calls.push(`start ${text}`)
+    if (text === 'A1') await blocked
+    calls.push(`done ${text}`)
+    return { ok: true }
+  }
+  try {
+    desktopSession(w, 'cx-1')
+    desktopSession(w, 'cx-2')
+    w.receive(msg('prompt', { text: 'A1' }, 'cx-1', 'A1-id'))
+    w.receive(msg('prompt', { text: 'B2' }, 'cx-2', 'B2-id'))
+    expect(await waitFor(() => calls.includes('done B2'))).toBe(true)
+    expect(calls).toEqual(['start A1', 'start B2', 'done B2'])
+    releaseA()
+    expect(await waitFor(() => inboxState(w, 'A1-id') === 'delivered')).toBe(true)
+    expect(calls).toEqual(['start A1', 'start B2', 'done B2', 'done A1'])
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a restart leaves only the in-flight desktop prompt uncertain and delivers the queue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-crash-'))
+  const db = join(dir, 'perch.db')
+  const original = codexAdapter.sendDesktopPrompt
+  const calls: string[] = []
+  let releaseB!: () => void
+  const blockedB = new Promise<void>((resolve) => { releaseB = resolve })
+  let impl: (text: string) => Promise<{ ok: boolean }> = async (text) => {
+    calls.push(text)
+    if (text === 'B') await blockedB
+    return { ok: true }
+  }
+  codexAdapter.sendDesktopPrompt = async ({ text }) => impl(text)
+  const w1 = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+  let w2: Watcher | null = null
+  try {
+    desktopSession(w1)
+    w1.receive(msg('prompt', { text: 'A' }, 'cx-desk', 'A-id'))
+    w1.receive(msg('prompt', { text: 'B' }, 'cx-desk', 'B-id'))
+    w1.receive(msg('prompt', { text: 'C' }, 'cx-desk', 'C-id'))
+    expect(await waitFor(() => calls.includes('B'))).toBe(true)
+    expect(inboxState(w1, 'A-id')).toBe('delivered')
+    expect(inboxState(w1, 'B-id')).toBe('submitting')
+    expect(inboxState(w1, 'C-id')).toBe('queued')
+    w1.db.close() // the crash: no commit for B, C never claimed
+    releaseB()
+    await Bun.sleep(40)
+
+    const afterRestart: string[] = []
+    impl = async (text) => { afterRestart.push(text); return { ok: true } }
+    w2 = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+    w2.away = true
+    w2.recoverDesktopDeliveries()
+    expect(await waitFor(() => inboxState(w2!, 'C-id') === 'delivered')).toBe(true)
+    expect(inboxState(w2, 'B-id')).toBe('uncertain')
+    expect(afterRestart).toEqual(['C']) // never resend the uncertain prompt
+    const failed = out(w2).find((m) => m.type === 'delivery_failed')
+    expect(failed?.body.ids).toEqual(['B-id'])
+    // A's acknowledgment was committed atomically with its inbox state before the crash.
+    expect(deliveredIds(w2)).toEqual(expect.arrayContaining(['A-id', 'C-id']))
+    expect(deliveredIds(w2)).not.toContain('B-id')
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    try { w1.db.close() } catch {}
+    try { w2?.db.close() } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a rejected desktop prompt is failed immediately and not retried on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-reject-'))
+  const db = join(dir, 'perch.db')
+  const original = codexAdapter.sendDesktopPrompt
+  codexAdapter.sendDesktopPrompt = async () => ({ ok: false, error: 'rejected' })
+  let w = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'no' }, 'cx-desk', 'no-id'))
+    expect(await waitFor(() => inboxState(w, 'no-id') === 'failed')).toBe(true)
+    expect(out(w).find((m) => m.type === 'delivery_failed')?.body.error).toBe('rejected')
+    w.db.close()
+    w = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+    w.recoverDesktopDeliveries()
+    expect(out(w).filter((m) => m.type === 'delivery_failed')).toHaveLength(1)
+    expect(inboxState(w, 'no-id')).toBe('failed')
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    try { w.db.close() } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('desktop echo suppression survives a watcher restart and pairs each id', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-echo-'))
+  const db = join(dir, 'perch.db')
+  const original = codexAdapter.sendDesktopPrompt
+  codexAdapter.sendDesktopPrompt = async () => ({ ok: true })
+  const w1 = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+  let w2: Watcher | null = null
+  try {
+    setPhones(w1, [{ name: 'p', pubkey: KEY_A, phone_echo: 1 }])
+    desktopSession(w1)
+    w1.receive(msg('prompt', { text: 'first' }, 'cx-desk', 'first-id'))
+    w1.receive(msg('prompt', { text: 'same' }, 'cx-desk', 'same-1'))
+    w1.receive(msg('prompt', { text: 'same' }, 'cx-desk', 'same-2'))
+    expect(await waitFor(() => deliveredIds(w1).length === 3)).toBe(true)
+    w1.db.close()
+
+    w2 = new Watcher(db, { home: dir, perchHome: dir, env: {} })
+    w2.away = true
+    const before = out(w2).filter((m) => m.type === 'user_prompt').length // canonical dispatch echoes
+    w2.userPrompt({ session_id: 'cx-desk', cwd: '/work', text: 'first', keys: null, agent: 'codex', agent_desktop: true })
+    w2.userPrompt({ session_id: 'cx-desk', cwd: '/work', text: 'same', keys: null, agent: 'codex', agent_desktop: true })
+    w2.userPrompt({ session_id: 'cx-desk', cwd: '/work', text: 'same', keys: null, agent: 'codex', agent_desktop: true })
+    expect(out(w2).filter((m) => m.type === 'user_prompt')).toHaveLength(before) // no second bubble
+    const submitted = out(w2).filter((m) => m.type === 'delivered' && m.body.stage === 'submitted')
+      .flatMap((m) => m.body.ids)
+    expect(submitted).toEqual(['first-id', 'same-1', 'same-2'])
+    // A later prompt with no echo record is a real prompt, not a suppressed one.
+    w2.userPrompt({ session_id: 'cx-desk', cwd: '/work', text: 'different', keys: null, agent: 'codex', agent_desktop: true })
+    expect(out(w2).filter((m) => m.type === 'user_prompt')).toHaveLength(before + 1)
+    // Another conversation containing the same text cannot consume these records.
+    w2.userPrompt({ session_id: 'cx-other', cwd: '/other', text: 'first', keys: null, agent: 'codex', agent_desktop: true })
+    expect(out(w2).filter((m) => m.type === 'user_prompt').some((m) => m.session_id === 'cx-other')).toBe(true)
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    try { w1.db.close() } catch {}
+    try { w2?.db.close() } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an expired desktop echo is pruned instead of suppressing a later prompt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-desk-echo-ttl-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = codexAdapter.sendDesktopPrompt
+  codexAdapter.sendDesktopPrompt = async () => ({ ok: true })
+  try {
+    desktopSession(w)
+    w.receive(msg('prompt', { text: 'old' }, 'cx-desk', 'old-id'))
+    expect(await waitFor(() => inboxState(w, 'old-id') === 'delivered')).toBe(true)
+    w.desktopEchoTtlMs = 0
+    const before = out(w).filter((m) => m.type === 'user_prompt').length
+    w.userPrompt({ session_id: 'cx-desk', cwd: '/work', text: 'old', keys: null, agent: 'codex', agent_desktop: true })
+    expect(out(w).filter((m) => m.type === 'user_prompt')).toHaveLength(before + 1)
+  } finally {
+    codexAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an old relay never receives update_progress checkpoints, while direct phones still do', async () => {
+  const { generateKeyPairSync } = await import('node:crypto')
+  const machine = new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
+  const localPub = (generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }) as any).x as string
+  const w = new Watcher(':memory:', { home: HOME, env: {} })
+  w.set('phones', '[]')
+  // A directly paired phone means progress must still be stored for the direct reader even when
+  // the relay is too old to acknowledge it.
+  w.db.run(
+    `insert into paired_phones (pubkey, name, e2e, phone_echo, token_hash, created, last_seen, baseline, revoked)
+     values (?, 'local', 2, 1, 'hash', ?, ?, 0, 0)`,
+    [localPub, Date.now(), Date.now()],
+  )
+  const seen: any[] = []
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = await req.json()
+      seen.push(body)
+      // An old relay accepts known types but silently drops update_progress (it is absent from
+      // its allowlist, so it never enters the ack list).
+      const acked = (body.outbox ?? []).filter((m: any) => m.type !== 'update_progress').map((m: any) => m.id)
+      return Response.json({ acked, inbox: [], cursor: 0, phones: [], relay_protocol: 5 })
+    },
+  })
+  try {
+    w.emitUpdateProgress('pulling', 15) // queued before the handshake: sent once, then forgotten
+    void w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
+    expect(await waitFor(() => w.relayHandshake)).toBe(true)
+    expect(await waitFor(() =>
+      (w.db.query(
+        `select relay_acked from outbox where json_extract(json, '$.type') = 'update_progress' order by seq limit 1`,
+      ).get() as any)?.relay_acked === 1,
+    )).toBe(true)
+    // A checkpoint after the handshake is marked relay-acked at insert: it never enters the
+    // relay outbox, but stays available to direct phones.
+    w.emitUpdateProgress('pulled', 60)
+    const progress = w.db.query(
+      `select relay_acked from outbox where json_extract(json, '$.type') = 'update_progress' order by seq`,
+    ).all() as { relay_acked: number }[]
+    expect(progress).toHaveLength(2)
+    expect(progress[1]!.relay_acked).toBe(1)
+    // Essential messages still go to the relay normally.
+    w.emit('delivered', 's1', { ids: ['x'] })
+    expect(await waitFor(() => seen.some((b) => b.outbox?.some((m: any) => m.type === 'delivered')))).toBe(true)
+    await Bun.sleep(50)
+    expect(seen.slice(1).every((b) => !b.outbox?.some((m: any) => m.type === 'update_progress'))).toBe(true)
+  } finally {
+    server.stop(true)
+  }
+})
+
+test('a protocol-6 relay acknowledges update_progress', async () => {
+  const { generateKeyPairSync } = await import('node:crypto')
+  const machine = new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
+  const w = new Watcher(':memory:', { home: HOME, env: {} })
+  w.set('phones', '[]')
+  const seen: any[] = []
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = await req.json()
+      seen.push(body)
+      return Response.json({
+        acked: (body.outbox ?? []).map((m: any) => m.id), inbox: [], cursor: 0, phones: [], relay_protocol: 6,
+      })
+    },
+  })
+  try {
+    w.emitUpdateProgress('pulling', 15)
+    void w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
+    expect(await waitFor(() => seen.some((b) => b.outbox?.some((m: any) => m.type === 'update_progress')))).toBe(true)
+    // Acknowledged and then pruned: the checkpoint does not stay in the outbox.
+    expect(await waitFor(() =>
+      (w.db.query(
+        `select count(*) n from outbox where json_extract(json, '$.type') = 'update_progress'`,
+      ).get() as any)?.n === 0,
+    )).toBe(true)
+  } finally {
+    server.stop(true)
+  }
+})
+
+test('a phone update that is already current reports ready and does not restart', async () => {
+  const { w } = typing()
+  w.perchHome = mkdtempSync(join(tmpdir(), 'perch-update-home-'))
+  w.updateDir = checkout()
+  w.git = async (args) => args[0] === 'rev-parse'
+    ? { code: 0, out: 'same\n', err: '' }
+    : { code: 0, out: '', err: '' }
+  const restarts = noRestart(w)
+  w.receive(msg('update', {}))
+  expect(await waitFor(() => out(w).some((m) => m.type === 'update_result'))).toBe(true)
+  expect(out(w).filter((m) => m.type === 'update_progress').map((m) => m.body.phase))
+    .toEqual(['pulling', 'ready'])
+  expect(restarts()).toBe(0)
+  expect(w.get('update_pending') ?? '0').toBe('0')
+})
+
+test('a slow pull reports progress before it finishes and refuses a concurrent update', async () => {
+  const { w } = typing()
+  w.perchHome = mkdtempSync(join(tmpdir(), 'perch-update-home-'))
+  w.updateDir = checkout()
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => { release = resolve })
+  w.git = async (args) => {
+    if (args[0] === 'rev-parse') return { code: 0, out: 'same\n', err: '' }
+    if (args[0] === 'pull') { await blocked; return { code: 0, out: '', err: '' } }
+    return { code: 0, out: '', err: '' }
+  }
+  const restarts = noRestart(w)
+  w.receive(msg('update', {}))
+  expect(await waitFor(() => out(w).some((m) => m.type === 'update_progress' && m.body.phase === 'pulling'))).toBe(true)
+  w.receive(msg('update', {}))
+  expect(await waitFor(() => out(w).some((m) =>
+    m.type === 'update_result' && String(m.body.error).includes('already running'),
+  ))).toBe(true)
+  release()
+  expect(await waitFor(() => out(w).some((m) => m.type === 'update_progress' && m.body.phase === 'ready'))).toBe(true)
+  expect(restarts()).toBe(0)
+})
+
+test('a failed pull reports failed and clears the update marker', async () => {
+  const { w } = typing()
+  w.perchHome = mkdtempSync(join(tmpdir(), 'perch-update-home-'))
+  w.updateDir = checkout()
+  w.git = async (args) => args[0] === 'pull'
+    ? { code: 1, out: '', err: 'fatal: nope\n' }
+    : { code: 0, out: 'same\n', err: '' }
+  w.receive(msg('update', {}))
+  expect(await waitFor(() => out(w).some((m) => m.type === 'update_result'))).toBe(true)
+  const result = out(w).find((m) => m.type === 'update_result')
+  expect(result?.body.ok).toBe(false)
+  expect(String(result?.body.error)).toContain('fatal: nope')
+  expect(out(w).filter((m) => m.type === 'update_progress').map((m) => m.body.phase))
+    .toEqual(['pulling', 'failed'])
+})
+
+test('an installed but offline Antigravity sidecar is not advertised as available', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-sidecar-offline-'))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  installAntigravitySidecar({ homeDir: dir, perchHome: dir, bunPath: '/opt/bun' })
+  try {
+    w.sessionStart({ session_id: 'ag-desk', cwd: '/work', keys: null, agent: 'antigravity', agent_desktop: true })
+    w.userPrompt({ session_id: 'ag-desk', cwd: '/work', text: 'hello', keys: null, agent: 'antigravity', agent_desktop: true })
+    expect(w.canReceivePrompts('antigravity', true)).toBe(false) // manifest without a running bridge
+
+    const sock = antigravitySidecarSocket(dir)
+    mkdirSync(dirname(sock), { recursive: true })
+    const bridge = Bun.serve({ unix: sock, fetch: () => Response.json({ ok: true }) })
+    try {
+      w.desktopHealth.clear() // drop the probe that ran while the bridge was absent
+      await w.probeDesktopHealthAll()
+      expect(await waitFor(() => w.canReceivePrompts('antigravity', true))).toBe(true)
+      const starts = out(w).filter((m) => m.type === 'session_start' && m.session_id === 'ag-desk')
+      expect(starts.at(-1)?.body.can_receive_prompts).toBe(true)
+    } finally {
+      bridge.stop(true)
+    }
+    await w.probeDesktopHealthAll()
+    expect(w.canReceivePrompts('antigravity', true)).toBe(false)
+  } finally {
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a disabled Antigravity sidecar never receives a prompt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-sidecar-disabled-'))
+  mkdirSync(dirname(antigravityConfigPath(dir)), { recursive: true })
+  writeFileSync(antigravityConfigPath(dir), JSON.stringify({ sidecars: { perch: { enabled: false } } }))
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = antigravityAdapter.sendDesktopPrompt
+  let sends = 0
+  antigravityAdapter.sendDesktopPrompt = async () => { sends++; return { ok: true } }
+  try {
+    w.sessionStart({ session_id: 'ag-desk', cwd: '/work', keys: null, agent: 'antigravity', agent_desktop: true })
+    w.userPrompt({ session_id: 'ag-desk', cwd: '/work', text: 'hello', keys: null, agent: 'antigravity', agent_desktop: true })
+    w.away = true
+    w.receive(msg('prompt', { text: 'blocked' }, 'ag-desk', 'blocked-id'))
+    expect(await waitFor(() => inboxState(w, 'blocked-id') === 'failed')).toBe(true)
+    expect(sends).toBe(0)
+    expect(String(out(w).find((m) => m.type === 'delivery_failed')?.body.error)).toContain('turned off')
+  } finally {
+    antigravityAdapter.sendDesktopPrompt = original
+    w.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a temporarily unavailable sidecar leaves the prompt queued', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-sidecar-wait-'))
+  installAntigravitySidecar({ homeDir: dir, perchHome: dir, bunPath: '/opt/bun' })
+  const w = new Watcher(':memory:', { home: dir, perchHome: dir, env: {} })
+  const original = antigravityAdapter.sendDesktopPrompt
+  let sends = 0
+  antigravityAdapter.sendDesktopPrompt = async () => { sends++; return { ok: true } }
+  try {
+    w.sessionStart({ session_id: 'ag-desk', cwd: '/work', keys: null, agent: 'antigravity', agent_desktop: true })
+    w.userPrompt({ session_id: 'ag-desk', cwd: '/work', text: 'hello', keys: null, agent: 'antigravity', agent_desktop: true })
+    w.away = true
+    w.receive(msg('prompt', { text: 'wait' }, 'ag-desk', 'wait-id'))
+    await Bun.sleep(60)
+    expect(sends).toBe(0)
+    expect(inboxState(w, 'wait-id')).toBe('queued')
+    expect(out(w).some((m) => m.type === 'delivery_failed')).toBe(false)
+  } finally {
+    antigravityAdapter.sendDesktopPrompt = original
     w.db.close()
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1682,14 +2204,6 @@ const fakeRemote = (w: Watcher, calls: string[][], remote = 'bbbb2222') => {
     return { code: 1, out: '' }
   }
 }
-const noPull = (w: Watcher) => {
-  let pulls = 0
-  w.gitSync = () => {
-    pulls++
-    return { exitCode: 0, stderr: Buffer.from('') } as any
-  }
-  return () => pulls
-}
 const noRestart = (w: Watcher) => {
   let restarts = 0
   w.restart = () => { restarts++ }
@@ -1701,7 +2215,6 @@ test('a check-only update reports the remote without pulling', async () => {
   w.updateDir = checkout()
   const calls: string[][] = []
   fakeRemote(w, calls)
-  const pulls = noPull(w)
   const restarts = noRestart(w)
   const id = crypto.randomUUID()
   w.receive({ ...msg('update', { check: true }), id })
@@ -1713,7 +2226,7 @@ test('a check-only update reports the remote without pulling', async () => {
   expect(w.clientUpdate).toMatchObject({ available: true, latest: 'bbbb2222' })
   expect(JSON.parse(w.get('client_update')!)).toMatchObject({ available: true, latest: 'bbbb2222' })
   expect(w.get('last_update')).toBeUndefined()
-  expect(pulls()).toBe(0)
+  expect(calls.some((c) => c[0] === 'pull')).toBe(false)
   expect(restarts()).toBe(0)
   expect(calls.map((c) => c[0])).toContain('fetch')
 })
@@ -1757,14 +2270,22 @@ test('a failed check replies with an error and keeps the last snapshot', async (
 
 test('a real update still pulls and restarts', async () => {
   const { w } = typing()
+  w.perchHome = mkdtempSync(join(tmpdir(), 'perch-update-home-'))
   w.updateDir = checkout()
   const pulls: string[][] = []
-  w.gitSync = (args) => {
-    pulls.push(args)
-    return { exitCode: 0, stderr: Buffer.from('') } as any
+  let head = 'aaaa1111'
+  w.git = async (args) => {
+    if (args[0] === 'rev-parse') return { code: 0, out: `${head}\n`, err: '' }
+    if (args[0] === 'pull') {
+      pulls.push(args)
+      head = 'bbbb2222'
+      return { code: 0, out: '', err: '' }
+    }
+    return { code: 0, out: '', err: '' }
   }
   const restarts = noRestart(w)
   w.receive(msg('update', {}))
+  expect(await waitFor(() => out(w).some((m) => m.type === 'update_result'))).toBe(true)
   const result = out(w).find((m) => m.type === 'update_result')
   expect(result?.body).toMatchObject({ ok: true })
   expect(result?.body.check).toBeUndefined()
