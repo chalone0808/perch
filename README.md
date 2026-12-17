@@ -62,7 +62,7 @@ sidecar you deliberately disabled is left disabled.
 
 Updates also stream checkpoints — downloading, installing, restarting, ready —
 so the phone's update card can show a progress bar. Checkpoints are transient
-and never enter the transcript; relay-mode phones need relay 0.4.5 or later,
+and never enter the transcript; relay-mode phones need relay 0.4.6 (protocol 6) or later,
 while direct-paired phones get them immediately.
 
 The relay and the phone side are agent-agnostic; adding another agent means
