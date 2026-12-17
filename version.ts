@@ -4,7 +4,9 @@
 // protocol can no longer talk to this client; the app treats a lower protocol as "update perch".
 // 0.5.11 gates the phone-prompt echo on the phone's advertised `phone_echo` capability, so the
 // frozen Flutter app no longer shows a duplicate of a prompt typed on the phone.
-export const VERSION = '0.5.12'
+// 0.5.13 adds desktop prompt delivery: Codex conversations accept `codex queue`, and the
+// Antigravity IDE accepts prompts through a Perch sidecar using `agentapi --as-user`.
+export const VERSION = '0.5.13'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
