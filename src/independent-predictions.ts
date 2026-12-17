@@ -211,6 +211,8 @@ export class IndependentPredictionProvider implements PredictionProvider {
       reason: `Sends up to ${this.maxContextMessages} recent messages to ${config.host} (${config.model}); this may use quota or cost money.`,
       generatesText: true,
       backendVersion: config.model,
+      model: config.model,
+      endpoint: config.endpoint,
     }
   }
 

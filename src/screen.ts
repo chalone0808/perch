@@ -21,9 +21,50 @@ export type ScreenSnapshot = {
   lines: ScreenLine[]
 }
 
-type Cell = { ch: string; highlight: boolean; cont?: boolean }
+/// A raw cell, used by the composer reader. Unlike `snapshot()` this keeps trailing spaces,
+/// combining marks and style bits that distinguish a dim placeholder from typed text.
+export type ComposerCell = { ch: string; cont: boolean; dim: boolean }
+
+export type ComposerGrid = {
+  cols: number
+  rows: number
+  cursor: { row: number; col: number }
+  /// Full-screen redraw counter (what `snapshot().version` reports).
+  version: number
+  /// Advances for any cursor movement, style/mode change, erase or redraw. A composer token is
+  /// bound to this so a redraw between prepare and write invalidates it.
+  revision: number
+  /// DECSET 2004. Both supported CLIs enable bracketed paste while accepting input.
+  bracketedPaste: boolean
+  /// True when the parser is between escape/UTF-8 bytes, so the grid is not a settled frame.
+  settled: boolean
+  menu: boolean
+  appCursor: boolean
+  lines: ComposerCell[][]
+}
+
+type Cell = { ch: string; highlight: boolean; cont?: boolean; dim?: boolean }
 
 const blank = (): Cell => ({ ch: ' ', highlight: false })
+
+/// Continuation bytes still needed to finish the last UTF-8 sequence, carried across chunks.
+/// TextDecoder holds those bytes back, so the grid is a frame that is still arriving and cannot
+/// be used as positive evidence.
+function utf8NeedAfter(bytes: Uint8Array, need = 0): number {
+  let remaining = need
+  for (const byte of bytes) {
+    if (remaining > 0) {
+      if ((byte & 0xc0) === 0x80) { remaining--; continue }
+      remaining = 0 // malformed split: the decoder emits a replacement and starts over
+    }
+    if ((byte & 0x80) === 0) continue
+    remaining = (byte & 0xe0) === 0xc0 ? 1
+      : (byte & 0xf0) === 0xe0 ? 2
+      : (byte & 0xf8) === 0xf0 ? 3
+      : 0
+  }
+  return remaining
+}
 
 // A terminal column is one or two cells wide. Combining marks take none, CJK/emoji take two.
 // This is not a full East Asian Width table; it covers what CLI text and menus actually use.
@@ -69,9 +110,13 @@ export class TerminalScreen {
   private saved: { row: number; col: number } | null = null
   private autowrap = true
   private appCursor = false
+  private bracketedPaste = false
   private inverse = false
   private background = false
+  private dim = false
   private version = 1
+  private revision = 1
+  private utf8Need = 0
   private decoder = new TextDecoder()
   private state: 'ground' | 'esc' | 'escSeq' | 'csi' | 'osc' = 'ground'
   private params = ''
@@ -105,10 +150,39 @@ export class TerminalScreen {
 
   private touch() {
     this.version++
+    this.revision++
+  }
+
+  /// The raw grid for the composer reader. Every cell is retained (including padding spaces and
+  /// combining marks) and the parse state tells the caller whether the frame is settled.
+  composerGrid(): ComposerGrid {
+    const snap = this.snapshot()
+    return {
+      cols: this._cols,
+      rows: this._rows,
+      cursor: snap.cursor,
+      version: snap.version,
+      revision: this.revision,
+      bracketedPaste: this.bracketedPaste,
+      settled: this.state === 'ground' && this.utf8Need === 0,
+      menu: snap.menu,
+      appCursor: snap.appCursor,
+      lines: this.grid().map((row) => row.map((cell) => ({
+        ch: cell.ch,
+        cont: cell.cont === true,
+        dim: cell.dim === true,
+      }))),
+    }
   }
 
   writeBytes(data: Uint8Array | string) {
-    this.write(typeof data === 'string' ? data : this.decoder.decode(data, { stream: true }))
+    if (typeof data === 'string') {
+      this.utf8Need = 0
+      this.write(data)
+      return
+    }
+    this.utf8Need = utf8NeedAfter(data, this.utf8Need)
+    this.write(this.decoder.decode(data, { stream: true }))
   }
 
   write(text: string) {
@@ -223,15 +297,24 @@ export class TerminalScreen {
   }
 
   private control(ch: string) {
-    if (ch === '\r') this.col = 0
+    if (ch === '\r') { this.col = 0; this.touch() }
     else if (ch === '\n') this.lineFeed()
-    else if (ch === '\b') this.col = Math.max(0, this.col - 1)
-    else if (ch === '\t') this.col = Math.min(this._cols - 1, (Math.floor(this.col / 8) + 1) * 8)
+    else if (ch === '\b') { this.col = Math.max(0, this.col - 1); this.touch() }
+    else if (ch === '\t') { this.col = Math.min(this._cols - 1, (Math.floor(this.col / 8) + 1) * 8); this.touch() }
   }
 
   private put(ch: string) {
     const width = charWidth(ch)
-    if (width === 0) return
+    // A combining mark takes no column: attach it to the cell it modifies instead of dropping it.
+    // The composer reader must compare exact text, and a dropped accent would change the bytes.
+    if (width === 0) {
+      const cells = this.grid()[this.row]
+      let c = Math.min(this.col - 1, this._cols - 1)
+      while (c > 0 && cells[c]?.cont) c--
+      if (c >= 0 && cells[c]) cells[c] = { ...cells[c], ch: cells[c].ch + ch }
+      this.touch()
+      return
+    }
     if (this.autowrap && this.col + width > this._cols) {
       this.lineFeed()
       this.col = 0
@@ -239,9 +322,9 @@ export class TerminalScreen {
     if (this.col >= this._cols) this.col = this._cols - 1
     const cells = this.grid()[this.row]
     const highlight = this.inverse || this.background
-    cells[this.col] = { ch, highlight }
+    cells[this.col] = { ch, highlight, ...(this.dim ? { dim: true } : {}) }
     if (width === 2 && this.col + 1 < this._cols) {
-      cells[this.col + 1] = { ch: '', highlight, cont: true }
+      cells[this.col + 1] = { ch: '', highlight, cont: true, ...(this.dim ? { dim: true } : {}) }
     }
     this.col = Math.min(this._cols, this.col + width)
     this.touch()
@@ -249,6 +332,7 @@ export class TerminalScreen {
 
   private lineFeed() {
     this.row++
+    this.touch()
     if (this.row >= this._rows) {
       this.scrollUp(1)
       this.row = this._rows - 1
@@ -372,13 +456,17 @@ export class TerminalScreen {
         break
       default: break
     }
+    if ('ABCDEFGH`df'.includes(ch)) this.touch()
   }
 
   private sgr(parts: number[]) {
     if (parts.length === 0) parts = [0]
+    let touched = false
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i]
-      if (p === 0) { this.inverse = false; this.background = false }
+      if (p === 0) { this.inverse = false; this.background = false; this.dim = false; touched = true }
+      else if (p === 2) { this.dim = true; touched = true }
+      else if (p === 22) { this.dim = false; touched = true }
       else if (p === 7) this.inverse = true
       else if (p === 27) this.inverse = false
       else if (p === 49) this.background = false
@@ -394,12 +482,14 @@ export class TerminalScreen {
         else if (mode === 2) i += 4
       }
     }
+    if (touched) this.touch()
   }
 
   private privateMode(parts: number[], on: boolean) {
     for (const p of parts) {
-      if (p === 1) this.appCursor = on
-      else if (p === 7) this.autowrap = on
+      if (p === 1) { this.appCursor = on; this.touch() }
+      else if (p === 7) { this.autowrap = on; this.touch() }
+      else if (p === 2004) { this.bracketedPaste = on; this.touch() }
       else if (p === 47 || p === 1047 || p === 1049) {
         if (on && !this.usingAlt) {
           this.saved = { row: this.row, col: this.col }

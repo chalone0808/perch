@@ -143,15 +143,17 @@ export class Keys {
   }
 }
 
-const bodyHash = (body: string) => createHash('sha256').update(body).digest('hex')
+// Strings hash their UTF-8 bytes, exactly as before; compressed requests hash the bytes that
+// actually went on the wire.
+const bodyHash = (body: string | Uint8Array) => createHash('sha256').update(body).digest('hex')
 
-export function directRequestProof(key: Buffer, method: string, path: string, ts: string, nonce: string, body: string): string {
+export function directRequestProof(key: Buffer, method: string, path: string, ts: string, nonce: string, body: string | Uint8Array): string {
   return createHmac('sha256', key)
     .update(`direct-v1\n${method}\n${path}\n${ts}\n${nonce}\n${bodyHash(body)}`)
     .digest('base64url')
 }
 
-export function directResponseProof(key: Buffer, nonce: string, body: string): string {
+export function directResponseProof(key: Buffer, nonce: string, body: string | Uint8Array): string {
   return createHmac('sha256', key)
     .update(`direct-v1-response\n${nonce}\n${bodyHash(body)}`)
     .digest('base64url')

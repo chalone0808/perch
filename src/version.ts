@@ -13,9 +13,13 @@
 // Antigravity sidecar's runtime health before advertising prompts.
 // 0.5.16 adds opt-in native Codex composer predictions over encrypted prediction controls.
 // 0.5.17 adds the opt-in Independent provider (bounded visible context to a configured endpoint).
-export const VERSION = '0.5.17'
+// 0.5.18 adds one-time Continue on laptop draft transfer for attached Claude Code and Codex CLI
+// sessions. The draft is pasted once into an empty composer and never submitted.
+export const VERSION = '0.5.18'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
 // 9 adds encrypted composer prediction requests and replies (native provider).
-export const PROTOCOL = 9
+// 10 adds `draft_write`/`draft_result`: one-time phone→CLI draft transfer with a launcher-issued,
+// single-use token. Live sync, previews and suggestions remain a later protocol.
+export const PROTOCOL = 10

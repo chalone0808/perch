@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { claudeComposer } from '../cli-composer'
 import { shellQuote } from './types'
 import type {
   AgentAdapter,
@@ -22,6 +23,7 @@ export const claudeAdapter: AgentAdapter = {
   supportsPty: true,
   inlineShellPrefixes: ['!'],
   inlineShellAcceptance: 'transcript',
+  composer: claudeComposer,
 
   normalizeHook(ctx: HookInvocationContext): NormalizedHookResult | null {
     const { event, raw, env } = ctx

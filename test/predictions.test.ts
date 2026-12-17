@@ -39,6 +39,9 @@ class FakeProvider {
       available: this.available,
       reason: this.available ? undefined : this.reason,
       generatesText: true,
+      ...(this.available
+        ? { model: `${this.id}-model`, endpoint: `https://${this.id}.example/v1/chat/completions` }
+        : {}),
     }
   }
 
@@ -452,6 +455,7 @@ test('independent generation uses the bounded phone context and is phone-bound',
     const start = out(w).filter((m) => m.type === 'session_start' && m.session_id === 's1').at(-1)
     expect(start?.body.composer_predictions.providers.independent).toMatchObject({
       available: true, generates_text: true,
+      model: 'independent-model', endpoint: 'https://independent.example/v1/chat/completions',
     })
     expect(start?.body.composer_predictions.providers.native).toMatchObject({ available: true })
 

@@ -3,6 +3,8 @@
 // Perch watcher endpoints (/hook/start, /hook/prompt, /hook/tool, /hook/result,
 // /hook/stop, /hook/end, /hook/permission).
 
+import type { ComposerSupport } from '../cli-composer'
+
 /// Quote a path/argument for the POSIX shell used by agent hook commands.
 export function shellQuote(s: string): string {
   return '"' + s.replace(/["\\$`]/g, '\\$&') + '"'
@@ -207,6 +209,12 @@ export interface AgentAdapter {
    * queue accepted it; the agent may consume it later, and its prompt hook confirms consumption.
    */
   sendDesktopPrompt?(opts: DesktopPromptOptions): Promise<DesktopPromptResult>
+
+  /**
+   * Composer reading for one-time draft transfer. Only an adapter that can positively identify an
+   * empty input and exact readback for a known layout sets `transfer: true`.
+   */
+  readonly composer?: ComposerSupport
 
   /** Build the binary, arguments, and environment for PTY launch (CLI adapters only). */
   buildLaunchSpec?(opts: LaunchSpecOptions): LaunchSpec

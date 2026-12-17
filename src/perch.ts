@@ -14,6 +14,7 @@
 // perch send <session> <text>  inject a phone message locally (testing without a server)
 import { mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, openSync, existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import { HOME, SOCK, resetCursor, clearRelayKv, hasLocalPhones, readLocalConfig } from './watcher'
@@ -23,6 +24,10 @@ import { relayFetch } from './net'
 import { acquireUpdateLock } from './update-lock'
 import { planUpdate } from './update-flow'
 import { TerminalScreen } from './screen'
+import {
+  bracketedPaste, COMPOSER_PROTOCOL, ComposerTokens, readbackMatches, validateTransferText,
+  type ComposerRead,
+} from './cli-composer'
 import { VERSION, PROTOCOL } from './version'
 import { agyAdapter, antigravityAdapter, claudeAdapter, codexAdapter, codexHooksHint, type AgentAdapter } from './adapters'
 import {
@@ -419,6 +424,13 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   mkdirSync(HOME, { recursive: true, mode: 0o700 })
   mkdirSync(`${HOME}/keys`, { recursive: true, mode: 0o700 })
   const keysSock = `${HOME}/keys/${process.pid}.sock`
+  // Continue-on-laptop is only for an attached terminal with local keyboard input. A phone-started
+  // (`PERCH_START_REF`) session has no local input, redirects output to a log, and must not create
+  // a composer surface at all.
+  const attached = !process.env.PERCH_START_REF && !!process.stdin?.isTTY
+  const composerSock = `${HOME}/keys/${process.pid}.composer.sock`
+  const launcherId = `launch_${randomBytes(16).toString('base64url')}`
+  const composer = adapter.composer
   let spec: ReturnType<NonNullable<AgentAdapter['buildLaunchSpec']>>
   try {
     spec = adapter.buildLaunchSpec({
@@ -447,22 +459,188 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     },
   })
   const term = proc.terminal!
+  // One lock covers every remote input path (legacy raw keys, menu keys, transfers). Local stdin
+  // is never blocked: the person at the keyboard always owns the terminal.
+  let operation: Promise<unknown> = Promise.resolve()
+  const withLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = operation.then(fn, fn)
+    operation = run.then(() => {}, () => {})
+    return run
+  }
+  let protection: { requestId: string; at: number } | null = null
+  // Increments before each local key chunk is forwarded. A token is bound to it, so a local edit
+  // invalidates remote ownership even when the redraw looks the same.
+  let localInput = 0
+  const tokens = new ComposerTokens()
+
+  const currentRead = (): ComposerRead => composer
+    ? composer.read(view.composerGrid())
+    : { state: 'unknown', layout: 'unavailable', revision: view.composerGrid().revision, text: null, reason: 'This CLI does not support draft transfer.' }
+
+  const json = (body: unknown, status = 200) => Response.json(body, { status })
+  const marked = (body: Record<string, unknown>, status = 200) => json({
+    perch_composer: 1, protocol: COMPOSER_PROTOCOL, launcher: launcherId, ...body,
+  }, status)
+
+  // Protection is released only when the launcher itself observes a settled empty input. A lease
+  // or watcher restart proves nothing, and an uncertain read must keep the guard.
+  const releaseProtectionIfEmpty = (read: ComposerRead) => {
+    if (!protection) return
+    if (Date.now() - protection.at < 1000) return
+    if (read.state === 'empty') protection = null
+  }
+
+  // A short deadline from the phone. A missing, malformed or already-elapsed value is refused
+  // before any local clamping; a far-future value is bounded to 15 seconds.
+  const deadline = (value: unknown): number | null => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+    if (value <= Date.now()) return null
+    return Math.min(value, Date.now() + 15_000)
+  }
+
+  const readBody = async (req: Request): Promise<Record<string, unknown> | null> => {
+    try {
+      const body = await req.json()
+      return body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null
+    } catch {
+      return null
+    }
+  }
+
+  const prepare = (body: Record<string, unknown>) => withLock(async () => {
+    const expires = deadline(body.expires_at)
+    if (!expires) return marked({ ok: false, status: 'expired', reason: 'The transfer expired before it reached the laptop.' }, 400)
+    if (!attached) return marked({ ok: false, status: 'unavailable', reason: 'This session has no local keyboard input.' })
+    if (!composer?.transfer) {
+      return marked({ ok: false, status: 'unavailable', reason: composer?.reason ?? 'This CLI does not support draft transfer.' })
+    }
+    const read = currentRead()
+    releaseProtectionIfEmpty(read)
+    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop already holds a draft from Perch.' })
+    if (read.state === 'draft') return marked({ ok: false, status: 'conflict', reason: 'The laptop already has a draft.' })
+    if (read.state !== 'empty') return marked({ ok: false, status: 'unavailable', reason: read.reason })
+    // Bound outstanding tokens; an expired or superseded one can never authorize a write.
+    const token = tokens.issue(read.revision, localInput, expires)
+    return marked({
+      ok: true, status: 'ready', token, revision: read.revision, local_input: localInput,
+      expires_at: expires, layout: read.layout,
+    })
+  })
+
+  const transfer = (body: Record<string, unknown>) => withLock(async () => {
+    const expires = deadline(body.expires_at)
+    if (!expires) return marked({ ok: false, status: 'expired', reason: 'The transfer expired before it reached the laptop.' }, 400)
+    const requestId = typeof body.request_id === 'string' ? body.request_id : ''
+    if (!requestId) return marked({ ok: false, status: 'unavailable', reason: 'The request is missing its id.' }, 400)
+    const validated = validateTransferText(body.text)
+    if (!validated.ok) return marked({ ok: false, status: 'unavailable', reason: validated.reason })
+    if (!attached || !composer?.transfer) {
+      return marked({ ok: false, status: 'unavailable', reason: composer?.reason ?? 'This session has no local keyboard input.' })
+    }
+    const token = typeof body.token === 'string' ? body.token : ''
+    const record = tokens.consume(token) // single use, even when the preconditions below fail
+    if (!record) return marked({ ok: false, status: 'conflict', reason: 'The laptop input changed before the draft arrived.' })
+    if (record.expires <= Date.now()) return marked({ ok: false, status: 'expired', reason: 'The transfer expired before it reached the laptop.' })
+    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop already holds a draft from Perch.' })
+    // Everything from this check through the write is synchronous: no local key chunk or other
+    // remote operation can interleave between consuming the token and pasting.
+    const before = currentRead()
+    if (before.state !== 'empty') {
+      return marked({ ok: false, status: 'conflict', reason: 'The laptop already has a draft.' })
+    }
+    if (before.revision !== record.revision || localInput !== record.localInput) {
+      return marked({ ok: false, status: 'conflict', reason: 'The laptop input changed before the draft arrived.' })
+    }
+    protection = { requestId, at: Date.now() }
+    term.write(bracketedPaste(validated.text))
+    // Wait for the destination to settle, then require exact readback. A socket write alone proves
+    // nothing, and a mismatch leaves both copies intact rather than retrying or rolling back.
+    // Count stability only after the frame has actually changed: the first read after the write is
+    // usually the old empty frame, and a slow repaint must not be mistaken for a missing paste.
+    const baseRevision = before.revision
+    let read = currentRead()
+    let changed = read.revision !== baseRevision
+    let stable = 0
+    const until = Date.now() + 2500
+    while (Date.now() < until) {
+      await Bun.sleep(40)
+      const next = currentRead()
+      if (!changed) {
+        if (next.revision !== baseRevision) { changed = true; read = next; stable = 0 }
+        continue
+      }
+      if (next.revision === read.revision) stable++
+      else { read = next; stable = 0 }
+      if (stable >= 2) break
+    }
+    if (readbackMatches(read, validated.text)) return marked({ ok: true, status: 'applied', revision: read.revision })
+    return marked({
+      ok: false, status: 'uncertain',
+      reason: read.state === 'unknown' ? read.reason : 'The laptop did not show the exact draft.',
+    })
+  })
+
+  const composerState = () => {
+    const read = currentRead()
+    releaseProtectionIfEmpty(read)
+    return marked({
+      ok: true,
+      state: read.state,
+      revision: read.revision,
+      local_input: localInput,
+      protected: protection != null,
+      ...(read.state === 'unknown' ? { reason: read.reason } : { layout: read.layout }),
+    })
+  }
+
   const keys = Bun.serve({
     unix: keysSock,
     fetch: async (req) => {
-      const path = new URL(req.url).pathname
-      if (req.method === 'GET' && path === '/screen') {
-        return Response.json(view.snapshot())
+      const url = new URL(req.url)
+      if (req.method === 'GET' && url.pathname === '/screen') {
+        if (url.searchParams.get('composer') === '1') return composerState()
+        const snap = view.snapshot()
+        // A downgraded watcher must not read the protected buffer through the legacy screen.
+        return Response.json(protection ? { ...snap, lines: [], protected: true } : snap)
       }
-      if (req.method === 'POST' && path === '/end') {
+      if (req.method === 'POST' && url.pathname === '/end') {
         try { proc.kill() } catch {}
         return new Response('ok')
       }
-      term.write(await req.text())
-      return new Response('ok')
+      const data = await req.text()
+      // All remote input shares the transfer's operation lock. A delayed menu key or prompt cannot
+      // land between the token check and the paste, and protection refuses it once a draft exists.
+      return withLock(async () => {
+        if (protection) return json({ error: 'protected', reason: 'The laptop has an unsent draft.' }, 409)
+        term.write(data)
+        return new Response('ok')
+      })
     },
   })
+  // The composer surface is separate and read/write-typed; no arbitrary bytes can be typed through
+  // it. Only an attached terminal exposes it.
+  const composerServer = attached && composer?.transfer
+    ? Bun.serve({
+        unix: composerSock,
+        fetch: async (req) => {
+          const path = new URL(req.url).pathname
+          if (req.method === 'GET' && path === '/composer') return composerState()
+          if (req.method === 'POST' && path === '/draft/prepare') {
+            const body = await readBody(req)
+            if (!body) return marked({ ok: false, status: 'unavailable', reason: 'The request body is invalid.' }, 400)
+            return prepare(body)
+          }
+          if (req.method === 'POST' && path === '/draft/transfer') {
+            const body = await readBody(req)
+            if (!body) return marked({ ok: false, status: 'unavailable', reason: 'The request body is invalid.' }, 400)
+            return transfer(body)
+          }
+          return marked({ ok: false, status: 'unavailable', reason: 'Unknown composer operation.' }, 404)
+        },
+      })
+    : null
   chmodSync(keysSock, 0o600) // only this user can type into the session
+  if (composerServer) chmodSync(composerSock, 0o600)
   // A resumed conversation may never fire SessionStart (agy), so announce it with this adapter's
   // agent kind; otherwise the phone keeps a stale card for the same conversation (often Claude).
   const resumeId = adapter.resumeSessionId?.(cmdArgs)
@@ -478,7 +656,13 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   }
   if (!process.env.PERCH_START_REF && stdin) {
     if (stdin.isTTY) stdin.setRawMode(true) // pass every key through untouched, including Ctrl+C
-    stdin.on('data', (d) => term.write(d))
+    stdin.on('data', (d) => {
+      // Count before forwarding, but never retain the bytes. Any local key invalidates a pending
+      // remote token immediately, even if the screen redraw hides the edit.
+      localInput++
+      tokens.invalidate()
+      term.write(d)
+    })
   }
   stdout.on('resize', () => {
     term.resize(stdout.columns, stdout.rows)
@@ -487,7 +671,9 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   const code = await proc.exited
   if (stdin.isTTY) stdin.setRawMode(false)
   keys.stop(true)
+  composerServer?.stop(true)
   rmSync(keysSock, { force: true })
+  rmSync(composerSock, { force: true })
   process.exit(code)
 }
 

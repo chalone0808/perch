@@ -94,9 +94,10 @@ a muted draft in the empty composer. There are two explicit choices:
   Native fails; the phone selection stays exactly what you chose.
 
 Suggestions are transient encrypted controls, never transcript rows or pushes,
-and are never sent until you edit and tap Send. Relay mode needs relay 0.4.7
-(protocol 7) and client 0.5.17 (protocol 9); direct pairing needs the new client
-only.
+and are never sent until you edit and tap Send. The current release is relay
+0.4.8 (protocol 8) and client 0.5.18 (protocol 10); direct pairing needs the new
+client only. See `docs/cli-draft-transfer.md` for one-time **Continue on laptop**
+draft transfer.
 
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
@@ -251,6 +252,16 @@ manually.
 - **Hybrid mode**: Local direct mode and relay pairing can coexist. `perch unpair`
   removes only the relay pairing (`config.json`) and keeps local direct serving active
   when enabled or locally paired phones exist.
+
+## Sync compression
+
+Direct sync and relay uploads negotiate HTTP gzip independently. Successful responses are gzipped
+when `Accept-Encoding` allows it; the direct response proof still covers the uncompressed UTF-8
+JSON, which the phone verifies after URLSession decodes it. A phone learns direct upload support
+from `upload_gzip_v1` in a signed identity response and then sends gzip to
+`POST /v1/direct/sync/gzip`; the original route stays identity-only, so an older watcher's 404
+falls back safely. Relay support is learned from `X-Perch-Sync-Upload: gzip-v1`. Details:
+`docs/sync-compression.md` in the parent repository.
 
 ## Updating
 

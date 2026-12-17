@@ -134,3 +134,23 @@ test('a dialog footer marks a menu; transcript tints and the prompt caret do not
   const compact = screen('list\r\nesc to close')
   expect(compact.snapshot().menu).toBe(true)
 })
+
+test('the composer grid surfaces an incomplete UTF-8 tail as unsettled', () => {
+  const s = new TerminalScreen(10, 3)
+  s.writeBytes(new TextEncoder().encode('❯ '))
+  expect(s.composerGrid().settled).toBe(true)
+  s.writeBytes(new Uint8Array([0xe4])) // first byte of 你; the decoder holds it back
+  expect(s.composerGrid().settled).toBe(false)
+  s.writeBytes(new Uint8Array([0xbd, 0xa0]))
+  expect(s.composerGrid().settled).toBe(true)
+  expect(s.composerGrid().lines[0].map((c) => c.ch).join('').trimEnd()).toBe('❯ 你')
+})
+
+test('cursor-only movement advances the composer revision', () => {
+  const s = screen('❯ ')
+  const before = s.snapshot().version
+  const revision = s.composerGrid().revision
+  s.write('\x1b[C')
+  expect(s.snapshot().version).toBeGreaterThanOrEqual(before)
+  expect(s.composerGrid().revision).toBeGreaterThan(revision)
+})

@@ -53,6 +53,166 @@ test('version and protocol are reported locally and in sync', async () => {
   } finally { server.stop(true) }
 })
 
+// A fake launcher composer socket for draft-transfer tests. It records every operation, never
+// touches a real terminal, and lives in a disposable temp home.
+const draftSetup = async (opts: {
+  prepare?: Record<string, unknown>
+  transfer?: Record<string, unknown>
+} = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-draft-'))
+  const keys = join(dir, 'k.sock')
+  const composer = join(dir, 'k.composer.sock')
+  const calls: any[][] = []
+  const server = Bun.serve({
+    unix: composer,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname
+      if (req.method === 'POST' && path === '/draft/prepare') {
+        const body = await req.json()
+        calls.push(['prepare', body])
+        return Response.json(opts.prepare ?? {
+          perch_composer: 1, ok: true, status: 'ready', token: 'tok', revision: 1, layout: 'claude-2.x',
+        })
+      }
+      if (req.method === 'POST' && path === '/draft/transfer') {
+        const body = await req.json()
+        calls.push(['transfer', body])
+        return Response.json(opts.transfer ?? { perch_composer: 1, ok: true, status: 'applied', revision: 2 })
+      }
+      if (req.method === 'GET' && path === '/composer') {
+        return Response.json({ perch_composer: 1, state: 'draft', revision: 2, protected: true })
+      }
+      return Response.json({}, { status: 404 })
+    },
+  })
+  const w = new Watcher(':memory:', { home: HOME })
+  w.keyDelay = 0
+  w.keys = async (_sock, data) => { calls.push(['keys', data]); return true }
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys, agent: 'claude' })
+  setPhones(w, [{ name: 'p', pubkey: KEY_A }])
+  w.receive(msg('presence', { away: true }, null as any))
+  return { w, server, calls, composer }
+}
+
+const draftResult = (w: Watcher) => out(w).find((m) => m.type === 'draft_result')
+const liveDraftResults = (w: Watcher) => (w.db.query('select json from outbox order by seq').all() as { json: string }[])
+  .map((r) => w.outboxMessage(r.json))
+  .filter((m) => m.type === 'draft_result')
+
+test('draft prepare returns a token only to the requesting phone and never persists it', async () => {
+  const { w, server } = await draftSetup()
+  try {
+    const requestId = crypto.randomUUID()
+    w.receive(msg('draft_write', {
+      action: 'prepare', request_id: requestId, expires_at: Date.now() + 10_000,
+    }), KEY_A)
+    expect(await waitFor(() => !!draftResult(w))).toBe(true)
+    const stored = draftResult(w)!
+    expect(stored.to).toEqual([KEY_A])
+    // The durable row carries a receipt, not the live token.
+    expect(stored.body).toEqual({ receipt: 'draft_result' })
+    const live = w.outboxMessage(JSON.stringify(stored))
+    expect(live.body).toMatchObject({ ref: requestId, status: 'ready', token: 'tok' })
+  } finally { server.stop(true) }
+})
+
+test('draft transfer pastes nothing itself, protects the input and reports applied', async () => {
+  const { w, server, calls } = await draftSetup()
+  try {
+    const expires = Date.now() + 10_000
+    w.receive(msg('draft_write', { action: 'prepare', request_id: 'p1', expires_at: expires }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'ready'))).toBe(true)
+    w.receive(msg('draft_write', {
+      action: 'transfer', request_id: 't1', token: 'tok',
+      text: 'Phone draft 你好', expires_at: expires,
+    }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'applied'))).toBe(true)
+    expect(calls.filter((c) => c[0] === 'transfer')).toEqual([
+      ['transfer', { token: 'tok', text: 'Phone draft 你好', request_id: 't1', expires_at: expires }],
+    ])
+    expect(calls.some((c) => c[0] === 'keys')).toBe(false)
+    expect(w.canType('s1')).toBe(false) // protected until the launcher observes an empty input
+  } finally { server.stop(true) }
+})
+
+test('a watcher restart re-adopts the launcher protection', async () => {
+  const { w, server } = await draftSetup()
+  try {
+    // The launcher keeps its guard across a watcher restart; only this process's map is lost.
+    w.protectedSessions.clear()
+    await w.adoptLauncherProtection()
+    expect(w.canType('s1')).toBe(false)
+  } finally { server.stop(true) }
+})
+
+test('a duplicate transfer request returns the known outcome without writing twice', async () => {
+  const { w, server, calls } = await draftSetup()
+  try {
+    const expires = Date.now() + 10_000
+    w.receive(msg('draft_write', { action: 'prepare', request_id: 'p1', expires_at: expires }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'ready'))).toBe(true)
+    const transfer = {
+      action: 'transfer', request_id: 't1', token: 'tok', text: 'hello', expires_at: expires,
+    }
+    w.receive(msg('draft_write', transfer), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'applied'))).toBe(true)
+    w.receive(msg('draft_write', transfer), KEY_A)
+    await settle()
+    expect(calls.filter((c) => c[0] === 'transfer')).toHaveLength(1)
+  } finally { server.stop(true) }
+})
+
+test('an uncertain transfer keeps protection and is never retried', async () => {
+  const { w, server, calls } = await draftSetup({
+    transfer: { perch_composer: 1, ok: false, status: 'uncertain', reason: 'no exact readback' },
+  })
+  try {
+    const expires = Date.now() + 10_000
+    w.receive(msg('draft_write', { action: 'prepare', request_id: 'p1', expires_at: expires }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'ready'))).toBe(true)
+    w.receive(msg('draft_write', {
+      action: 'transfer', request_id: 't1', token: 'tok', text: 'hello', expires_at: expires,
+    }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'uncertain'))).toBe(true)
+    await settle()
+    expect(calls.filter((c) => c[0] === 'transfer')).toHaveLength(1)
+    expect(w.canType('s1')).toBe(false)
+  } finally { server.stop(true) }
+})
+
+test('a protected draft refuses terminal menus and raw menu keys', async () => {
+  const { w, server } = await draftSetup()
+  try {
+    const expires = Date.now() + 10_000
+    w.receive(msg('draft_write', { action: 'prepare', request_id: 'p1', expires_at: expires }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'ready'))).toBe(true)
+    w.receive(msg('draft_write', {
+      action: 'transfer', request_id: 't1', token: 'tok', text: 'hello', expires_at: expires,
+    }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'applied'))).toBe(true)
+    w.receive(msg('terminal', { action: 'open' }), KEY_A)
+    w.receive(msg('keys', { keys: ['enter'] }), KEY_A)
+    expect(await waitFor(() => out(w).filter((m) =>
+      m.type === 'terminal_screen' && typeof m.body?.error === 'string').length >= 2)).toBe(true)
+  } finally { server.stop(true) }
+})
+
+test('detached/phone-started sessions and expired deadlines never reach the composer', async () => {
+  const { w, server, calls } = await draftSetup()
+  try {
+    w.db.run('update sessions set phone_owned = 1 where id = ?', ['s1'])
+    w.receive(msg('draft_write', {
+      action: 'prepare', request_id: 'p1', expires_at: Date.now() + 10_000,
+    }), KEY_A)
+    expect(await waitFor(() => draftResult(w)?.body?.status === 'unavailable')).toBe(true)
+    w.receive(msg('draft_write', {
+      action: 'prepare', request_id: 'p2', expires_at: Date.now() - 1_000,
+    }), KEY_A)
+    expect(await waitFor(() => out(w).filter((m) => m.type === 'draft_result').length >= 2)).toBe(true)
+    expect(calls).toEqual([])
+  } finally { server.stop(true) }
+})
+
 test('update progress is a transient, machine-scoped outbox message', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.machine = 'test-machine'

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { codexComposer } from '../cli-composer'
 import { shellQuote } from './types'
 import type {
   AgentAdapter,
@@ -159,6 +160,7 @@ export const codexAdapter: AgentAdapter = {
   supportsPty: true,
   inlineShellPrefixes: ['!'],
   inlineShellAcceptance: 'typed',
+  composer: codexComposer,
   // Codex confirms a submitted prompt through its UserPromptSubmit hook. Trust the hook rather
   // than the rollout transcript: newer Codex builds compress rollouts (`.jsonl.zst`), which the
   // plain-text reader cannot parse, so a message the agent took would otherwise be reported lost.

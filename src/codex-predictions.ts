@@ -37,6 +37,9 @@ export interface PredictionAvailability {
   /** This provider asks the model for new text and consumes usage when it runs. */
   generatesText: boolean
   backendVersion?: string
+  /** Configured model and endpoint, advertised only when the provider can make calls. */
+  model?: string
+  endpoint?: string
 }
 
 export interface PredictionRequestOptions {

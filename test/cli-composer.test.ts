@@ -1,0 +1,218 @@
+import { expect, test } from 'bun:test'
+import {
+  bracketedPaste,
+  claudeComposer,
+  codexComposer,
+  ComposerTokens,
+  readbackMatches,
+  validateTransferText,
+  type ComposerRead,
+} from '../src/cli-composer'
+import type { ComposerCell, ComposerGrid } from '../src/screen'
+
+const cell = (ch: string, dim = false): ComposerCell => ({ ch, cont: false, dim })
+
+function makeGrid(opts: {
+  text?: string
+  cursor?: number
+  glyph?: string
+  dimText?: boolean
+  bracketedPaste?: boolean
+  settled?: boolean
+  menu?: boolean
+  footer?: string
+  secondLine?: string
+  cursorRow?: number
+  cols?: number
+} = {}): ComposerGrid {
+  const cols = opts.cols ?? 80
+  const rows = 12
+  const lines: ComposerCell[][] = Array.from({ length: rows }, () =>
+    Array.from({ length: cols }, () => cell(' ')),
+  )
+  const glyph = opts.glyph ?? '❯'
+  const composer = `${glyph} ${opts.text ?? ''}`
+  const target = opts.cursorRow ?? (opts.footer || opts.secondLine ? rows - 2 : rows - 1)
+  for (let i = 0; i < composer.length && i < cols; i++) {
+    lines[target][i] = cell(composer[i], (opts.dimText ?? false) && i >= 2)
+  }
+  if (opts.footer) {
+    for (let i = 0; i < opts.footer.length && i < cols; i++) {
+      lines[rows - 1][i] = cell(opts.footer[i], true)
+    }
+  }
+  if (opts.secondLine) {
+    for (let i = 0; i < opts.secondLine.length && i < cols; i++) {
+      lines[rows - 1][i] = cell(opts.secondLine[i])
+    }
+  }
+  return {
+    cols,
+    rows,
+    cursor: { row: target, col: opts.cursor ?? (2 + (opts.text?.length ?? 0)) },
+    version: 10,
+    revision: 42,
+    bracketedPaste: opts.bracketedPaste ?? true,
+    settled: opts.settled ?? true,
+    menu: opts.menu ?? false,
+    appCursor: false,
+    lines,
+  }
+}
+
+const expectUnknown = (read: ComposerRead) => {
+  expect(read.state).toBe('unknown')
+  if (read.state === 'unknown') expect(read.reason.length).toBeGreaterThan(0)
+}
+
+test('claude: an empty composer with the caret after the prompt is empty', () => {
+  const read = claudeComposer.read(makeGrid({ cursor: 2 }))
+  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+})
+
+test('claude: a dim placeholder is a hint, not a draft', () => {
+  const read = claudeComposer.read(makeGrid({ text: 'Try "fix a bug"', dimText: true, cursor: 2 }))
+  expect(read.state).toBe('empty')
+})
+
+test('claude: typed text is a draft and its exact text is returned', () => {
+  const read = claudeComposer.read(makeGrid({ text: 'Phone draft 你好', cursor: 18 }))
+  expect(read).toEqual({ state: 'draft', layout: 'claude-2.x', revision: 42, text: 'Phone draft 你好' })
+})
+
+test('claude: wide characters read back exactly without trailing padding', () => {
+  const grid = makeGrid({ cursor: 9 })
+  const target = grid.rows - 1
+  for (let i = 0; i < grid.cols; i++) grid.lines[target][i] = cell(' ')
+  grid.lines[target][0] = cell('❯')
+  grid.lines[target][1] = cell(' ')
+  // A wide glyph owns two cells; the continuation cell carries no text. Slicing by string index
+  // instead of cell index would include the padding to the right.
+  grid.lines[target][2] = cell('你')
+  grid.lines[target][3] = { ch: '', cont: true, dim: false }
+  grid.lines[target][4] = cell('好')
+  grid.lines[target][5] = { ch: '', cont: true, dim: false }
+  grid.lines[target][6] = cell('a')
+  grid.lines[target][7] = cell('b')
+  grid.lines[target][8] = cell('c')
+  const read = claudeComposer.read(grid)
+  expect(read).toMatchObject({ state: 'draft', text: '你好abc' })
+})
+
+test('claude: typed spaces with a moved caret are ambiguous', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ text: '   ', cursor: 5 })))
+})
+
+test('claude: a dim hint with a caret inside it is ambiguous', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ text: 'Try "fix a bug"', dimText: true, cursor: 9 })))
+})
+
+test('claude: collapsed paste placeholders are refused', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ text: '[Pasted Content 3354 chars]', cursor: 31 })))
+})
+
+test('claude: bracketed paste must be active', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ bracketedPaste: false, cursor: 2 })))
+})
+
+test('claude: a menu, an unsettled frame or transcript below the composer is unknown', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ menu: true, cursor: 2 })))
+  expectUnknown(claudeComposer.read(makeGrid({ settled: false, cursor: 2 })))
+  expectUnknown(claudeComposer.read(makeGrid({ secondLine: 'transcript output', cursor: 2 })))
+})
+
+test('claude: a caret on a wrapped continuation row is unknown', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ cursorRow: 4, cursor: 3 })))
+})
+
+test('claude: a password prompt is never a composer', () => {
+  expectUnknown(claudeComposer.read(makeGrid({ text: 'Password:', cursor: 11 })))
+})
+
+test('codex uses its own prompt glyph', () => {
+  const read = codexComposer.read(makeGrid({ glyph: '›', cursor: 2 }))
+  expect(read).toEqual({ state: 'empty', layout: 'codex-0.x', revision: 42, text: '' })
+  expectUnknown(claudeComposer.read(makeGrid({ glyph: '›', cursor: 2 })))
+})
+
+test('a dim CLI footer below the composer does not hide an empty input', () => {
+  const read = claudeComposer.read(makeGrid({ cursor: 2, footer: '? for shortcuts' }))
+  expect(read.state).toBe('empty')
+})
+
+test('bracketed paste never lets control bytes terminate the paste', () => {
+  expect(bracketedPaste('a\x1b[201~b\nc')).toBe('\x1b[200~a[201~b\nc\x1b[201~')
+})
+
+test('a transfer is paste-only: no Enter, no flush and no editing keys', () => {
+  const bytes = bracketedPaste('Phone draft 你好\nSecond line')
+  expect(bytes.startsWith('\x1b[200~')).toBe(true)
+  expect(bytes.endsWith('\x1b[201~')).toBe(true)
+  expect(bytes).not.toContain('\r')
+  expect(bytes).not.toContain('\x1b[A')
+  expect(bytes).not.toContain('\x1b[3~')
+  expect(bytes).not.toContain('\x1b[D')
+})
+
+test('transfer text rejects control characters, commands and collapsed pastes', () => {
+  expect(validateTransferText('')).toEqual({ ok: false, reason: 'The draft is empty.' })
+  expect(validateTransferText('   ')).toEqual({ ok: false, reason: 'The draft is empty.' })
+  expect(validateTransferText('/compact').ok).toBe(false)
+  expect(validateTransferText('  !ls').ok).toBe(false)
+  expect(validateTransferText('line\r\nnext').ok).toBe(false)
+  expect(validateTransferText('bell\x07').ok).toBe(false)
+  expect(validateTransferText('[Pasted text #1]').ok).toBe(false)
+  expect(validateTransferText('x'.repeat(8_001)).ok).toBe(false)
+})
+
+test('transfer text preserves exact whitespace and Unicode', () => {
+  const text = '  Phone draft 你好 \nSecond line\t'
+  expect(validateTransferText(text)).toEqual({ ok: true, text })
+})
+
+test('a transfer token is single-use and bound to the observed state', () => {
+  let now = 1_000
+  const tokens = new ComposerTokens(() => now)
+  const token = tokens.issue(7, 3, 2_000)
+  expect(tokens.consume(token)).toEqual({ revision: 7, localInput: 3, expires: 2_000 })
+  // A second consume never succeeds, even before the deadline.
+  expect(tokens.consume(token)).toBeNull()
+})
+
+test('a local key invalidates every outstanding token immediately', () => {
+  const tokens = new ComposerTokens()
+  const first = tokens.issue(1, 0, Date.now() + 10_000)
+  const second = tokens.issue(1, 0, Date.now() + 10_000)
+  expect(tokens.size).toBe(2)
+  tokens.invalidate()
+  expect(tokens.size).toBe(0)
+  expect(tokens.consume(first)).toBeNull()
+  expect(tokens.consume(second)).toBeNull()
+})
+
+test('expired tokens are pruned and never authorize a write', () => {
+  let now = 1_000
+  const tokens = new ComposerTokens(() => now)
+  const token = tokens.issue(1, 0, 1_500)
+  now = 1_501
+  tokens.prune()
+  expect(tokens.size).toBe(0)
+  expect(tokens.consume(token)).toBeNull()
+})
+
+test('at most eight tokens are retained', () => {
+  const tokens = new ComposerTokens()
+  const first = tokens.issue(1, 0, Date.now() + 10_000)
+  for (let i = 0; i < 9; i++) tokens.issue(1, 0, Date.now() + 10_000)
+  expect(tokens.size).toBe(8)
+  expect(tokens.consume(first)).toBeNull()
+})
+
+test('readback is applied only for exact draft text', () => {
+  expect(readbackMatches({ state: 'draft', layout: 'l', revision: 1, text: 'abc' }, 'abc')).toBe(true)
+  expect(readbackMatches({ state: 'draft', layout: 'l', revision: 1, text: 'abc ' }, 'abc')).toBe(false)
+  expect(readbackMatches({ state: 'empty', layout: 'l', revision: 1, text: '' }, 'abc')).toBe(false)
+  expect(readbackMatches({
+    state: 'unknown', layout: 'l', revision: 1, text: null, reason: 'x',
+  }, 'abc')).toBe(false)
+})

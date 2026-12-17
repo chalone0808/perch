@@ -14,6 +14,11 @@ import {
   type Version,
 } from './e2e'
 import { relayFetch } from './net'
+import {
+  acceptable, decodeUtf8, GZIP_THRESHOLD, gzipBytes, gzipSavesEnough, GzipDecodeError,
+  identityJson, parseAcceptEncoding, parseContentEncoding, readBoundedBody, syncJsonResponse,
+  ungzipSingleMember,
+} from './compression'
 import { getAdapter } from './adapters'
 import { refreshInstalledHooks } from './hook-refresh'
 import {
@@ -35,6 +40,7 @@ import {
   type PredictionMessage,
 } from './independent-predictions'
 import type { ScreenSnapshot } from './screen'
+import { validateTransferText } from './cli-composer'
 import { VERSION, PROTOCOL } from './version'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
@@ -480,6 +486,10 @@ export class Watcher {
   // A successful sync response without `relay_protocol` is an old relay too. Distinguish that
   // from "no response yet", where progress messages must still be queued for a possible new relay.
   relayHandshake = false
+  // Upload gzip is opt-in and learned from a successful sync response, scoped in memory to the
+  // current endpoint/account/pairing and re-probed after five minutes.
+  relayUploadScope = ''
+  relayUploadUntil = 0
   // Native composer predictions. The provider is installed at watcher boot; tests replace it.
   // Availability is probed asynchronously and advertised on session_start so the phone only
   // asks when this Codex build and this Perch client both support the feature.
@@ -595,6 +605,15 @@ export class Watcher {
   turnPrompt = new Map<string, { text: string; at: number }>()
   // types into the session's terminal via the `perch claude` launcher that owns it
   keys = async (sock: string, data: string) => (await fetch('http://perch/keys', { unix: sock, method: 'POST', body: data })).ok
+  // Sessions whose launcher holds a phone-transferred draft. Every ordinary input path is refused
+  // or held while this is set; the launcher's own observation of a settled empty input releases it.
+  protectedSessions = new Map<string, { requestId: string; at: number }>()
+  private protectionTimers = new Map<string, ReturnType<typeof setInterval>>()
+  // Tokens issued by a launcher for a verified empty composer, bound in memory to the requesting
+  // phone and session. Never persisted and never logged.
+  private draftTokens = new Map<string, { phone: string; session: string; expires: number }>()
+  // Bodies that must never reach SQLite (a prepare token), resolved from memory when sealing.
+  private transientBodies = new Map<string, unknown>()
   /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
   /// keys socket, and screen bridge; it survives a watcher restart.
   spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): ChildProcess => {
@@ -633,6 +652,9 @@ export class Watcher {
   terminalTtl = 5 * 60_000 // a crashed app must not hold prompts forever
   // A session with a menu sheet open holds queued prompts until close (or the TTL).
   terminalActive = new Set<string>()
+  // Which authenticated phone opened the menu. A second phone can read the sheet but only the
+  // owner may move it or close it; a stale close must never press keys or release the hold.
+  terminalOwners = new Map<string, string>()
   terminalTimers = new Map<string, ReturnType<typeof setTimeout>>()
   // transcript read position per session, and recent texts already sent (the final reply comes
   // from the Stop hook before it's in the transcript; it must not be sent again when it lands)
@@ -667,7 +689,11 @@ export class Watcher {
         seq integer primary key autoincrement, session_id text not null, text text not null,
         phone_msg_id text, created integer not null, consumed integer not null default 0);
       create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text);
+      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text);
+      create table if not exists draft_receipts (
+        phone text not null, session text not null, request_id text not null,
+        status text not null, created integer not null,
+        primary key (phone, session, request_id));
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -695,6 +721,7 @@ export class Watcher {
     const sessionCols = new Set(
       (this.db.query('pragma table_info(sessions)').all() as { name: string }[]).map((c) => c.name),
     )
+    if (!sessionCols.has('composer')) this.db.run('alter table sessions add column composer text')
     if (!sessionCols.has('agent')) this.db.run('alter table sessions add column agent text')
     if (!sessionCols.has('agent_desktop')) this.db.run('alter table sessions add column agent_desktop integer not null default 0')
     if (!sessionCols.has('ended')) {
@@ -730,6 +757,8 @@ export class Watcher {
     this.directId = directId
     this.away = this.get('away') === '1'
     this.scrubPredictionState()
+    // Draft receipts only suppress duplicate writes inside the request lifetime.
+    this.db.run('delete from draft_receipts where created < ?', [Date.now() - 10 * 60_000])
   }
 
   routingId(): string {
@@ -756,11 +785,21 @@ export class Watcher {
   /// Writes a prepared message to the outbox. `relay_acked` marks rows the relay must not be sent
   /// (an old relay drops the type without acknowledging it, which would retry forever); direct
   /// phones still read them from the same table.
-  private storeMessage(m: Msg, relayAcked = false) {
+  private storeMessage(m: Msg, relayAcked = false, inMemoryBody?: unknown) {
+    if (inMemoryBody !== undefined) this.transientBodies.set(m.id, inMemoryBody)
+    const row = inMemoryBody === undefined ? m : { ...m, body: { receipt: m.type } }
     this.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, ?, ?)',
-      [m.id, JSON.stringify(m), relayAcked ? 1 : 0, Date.now()])
+      [m.id, JSON.stringify(row), relayAcked ? 1 : 0, Date.now()])
     this.onOutbox()
     for (const wake of [...this.directWaiters]) wake()
+  }
+
+  /// The body to seal is resolved from memory first, so a token never has to exist at rest.
+  outboxMessage(json: string): Msg {
+    const m = JSON.parse(json) as Msg
+    const live = this.transientBodies.get(m.id)
+    if (live !== undefined) m.body = live
+    return m
   }
 
   emit(type: string, session_id: string | null, body: any, notify = false, to?: string[], snapshot = false, partial = false) {
@@ -820,15 +859,15 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop, last_turn_id from sessions where ended = 0 and announced = 1 order by updated desc`)
-      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; last_turn_id: string | null }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id from sessions where ended = 0 and announced = 1 order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
         cwd: s.cwd,
         machine: this.machine ?? hostname(),
         agent: s.agent ?? 'claude',
         agent_desktop: s.agent_desktop === 1,
-        ...this.capabilityBody(s.agent, s.agent_desktop === 1),
+        ...this.capabilityBody(s.agent, s.agent_desktop === 1, s.composer),
         ...(s.last_turn_id ? { last_turn_id: s.last_turn_id } : {}),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
@@ -956,6 +995,12 @@ export class Watcher {
       .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
+    // A new launcher process for the same session id is a new terminal: the old draft and the
+    // protection that guarded it are gone. Never carry either across a resume/fork/switch.
+    if (existing?.keys && keys && existing.keys !== keys) {
+      this.clearProtection(session_id)
+      for (const [token, record] of this.draftTokens) if (record.session === session_id) this.draftTokens.delete(token)
+    }
     const anchorPid = anchor?.pid ?? existing?.anchor_pid ?? null
     const anchorStarted = anchor?.started ?? existing?.anchor_started ?? null
     // Only a re-fired start from the same launcher socket in the same folder (compact/resume) keeps
@@ -966,13 +1011,17 @@ export class Watcher {
     // request (a suggested next message), which must never become a card. A real prompt or tool
     // announces it through `announce()`.
     const announced = existing ? existing.announced === 1 : !agentDesktop
-    const capability = this.capabilityBody(agentName, agentDesktop)
+    // Only an attached launcher creates a composer socket. A detached/phone-started terminal, an
+    // old launcher, or a non-CLI adapter has no transfer surface at all.
+    const composerSock = this.composerSocketFor(keys)
+    const composer = composerSock && existsSync(composerSock) ? composerSock : null
+    const capability = this.capabilityBody(agentName, agentDesktop, composer)
     const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id)
-        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?)`,
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null],
+        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id)
+        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?)`,
+      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null],
     )
     if (announced) {
       this.emit('session_start', session_id, {
@@ -1046,17 +1095,39 @@ export class Watcher {
     }
   }
 
-  private capabilityBody(agent: string | null, desktop: boolean): {
+  /// The composer socket the launcher derives from its keys socket. It exists only for an attached
+  /// interactive terminal; callers still check `existsSync` so an old launcher is never probed.
+  private composerSocketFor(keys: string | null): string | null {
+    if (!keys || !keys.endsWith('.sock')) return null
+    return `${keys.slice(0, -'.sock'.length)}.composer.sock`
+  }
+
+  private composerSocket(session: string): string | null {
+    return (this.db.query('select composer from sessions where id = ?').get(session) as
+      { composer: string | null } | null)?.composer ?? null
+  }
+
+  private capabilityBody(agent: string | null, desktop: boolean, composer: string | null = null): {
     can_receive_prompts: boolean
     can_receive_reason?: string
     composer_predictions?: Record<string, unknown>
+    composer_transfer?: Record<string, unknown>
   } {
-    if (!desktop) return { can_receive_prompts: true }
+    if (!desktop) {
+      // One-time draft transfer is implemented for the two CLI layouts the composer reader can
+      // positively identify. A launcher without a composer socket advertises nothing.
+      const name = (agent ?? 'claude').toLowerCase()
+      if (composer && (name === 'claude' || name === 'codex')) {
+        return { can_receive_prompts: true, composer_transfer: { supported: true, agents: ['claude', 'codex'] } }
+      }
+      return { can_receive_prompts: true }
+    }
     const status = this.desktopPromptStatus(agent)
     const body: {
       can_receive_prompts: boolean
       can_receive_reason?: string
       composer_predictions?: Record<string, unknown>
+      composer_transfer?: Record<string, unknown>
     } = {
       can_receive_prompts: status.available,
       ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
@@ -1083,6 +1154,8 @@ export class Watcher {
             available: independent.available,
             generates_text: true,
             ...(independent.available || !independent.reason ? {} : { reason: independent.reason }),
+            ...(independent.available && independent.model ? { model: independent.model } : {}),
+            ...(independent.available && independent.endpoint ? { endpoint: independent.endpoint } : {}),
           },
         },
       }
@@ -1134,7 +1207,9 @@ export class Watcher {
 
   private setIndependentPredictionStatus(next: PredictionAvailability) {
     const changed = next.available !== this.independentPredictionStatus.available ||
-      (next.reason ?? '') !== (this.independentPredictionStatus.reason ?? '')
+      (next.reason ?? '') !== (this.independentPredictionStatus.reason ?? '') ||
+      (next.model ?? '') !== (this.independentPredictionStatus.model ?? '') ||
+      (next.endpoint ?? '') !== (this.independentPredictionStatus.endpoint ?? '')
     this.independentPredictionStatus = next
     if (changed) this.refreshPredictionCapabilities()
   }
@@ -1514,7 +1589,10 @@ export class Watcher {
     this.blocked.delete(session_id)
     this.modal.delete(session_id)
     this.releaseTerminal(session_id)
-    this.db.run('update sessions set keys = null, ended = 1 where id = ?', [session_id])
+    // Protection and tokens belong to the live launcher. They cannot outlive the session.
+    this.clearProtection(session_id)
+    for (const [token, record] of this.draftTokens) if (record.session === session_id) this.draftTokens.delete(token)
+    this.db.run('update sessions set keys = null, composer = null, ended = 1 where id = ?', [session_id])
     this.expireApprovals(session_id)
     const queued = this.db.query(`select id from inbox where session_id = ? and state = 'queued'`).all(session_id) as { id: string }[]
     if (queued.length) {
@@ -1890,6 +1968,7 @@ export class Watcher {
       this.emit('request_expired', session_id, { request_id: requestId })
       this.emit('decision_result', session_id, { ref: m.id, ok: false, error })
     }
+    if (this.protectedSessions.has(session_id)) return expire('The laptop has an unsent draft.')
     const row = this.db.query('select keys, agent from sessions where id = ?').get(session_id) as
       { keys: string | null; agent: string | null } | null
     const adapter = getAdapter(row?.agent)
@@ -2208,9 +2287,179 @@ export class Watcher {
       if (receipt !== row.body) this.db.run('update inbox set body = ? where id = ?', [receipt, row.id])
     }
     this.db.run(`delete from outbox where json_extract(json, '$.type') = 'composer_prediction'`)
+    // A draft_result row whose real body only lived in memory has lost its token; it can never
+    // authorise a transfer again. Drop it instead of delivering a receipt-shaped answer.
+    this.db.run(`delete from outbox where json_extract(json, '$.type') = 'draft_result' and json_extract(json, '$.body.receipt') is not null`)
+  }
+
+  /// Phone → laptop one-time draft transfer. Handled before the inbox dedupe: a retried request
+  /// may arrive under a new message id on another route and must return the known outcome without
+  /// writing twice. Only a receipt is persisted; the text and token stay in memory.
+  private async handleDraftWrite(m: Msg, from: string | undefined) {
+    const session = m.session_id
+    const body = (m.body ?? {}) as Record<string, unknown>
+    const action = body.action
+    const requestId = typeof body.request_id === 'string'
+      ? body.request_id
+      : typeof body.ref === 'string' ? body.ref : ''
+    if (!from || !session || !requestId || (action !== 'prepare' && action !== 'transfer')) return
+    // The sender is the authenticated decryption key; never trust a body field for it.
+    if (!this.pairedPhone(from)) return
+    const expires = this.draftDeadline(body.expires_at)
+    if (!expires) {
+      this.setDraftReceipt(from, session, requestId, 'expired')
+      this.emitDraftResult(session, from, requestId, 'expired', { reason: 'The transfer expired before it reached the laptop.' })
+      return
+    }
+    if (action === 'prepare') return this.draftPrepare(session, from, requestId, expires)
+    return this.draftTransfer(session, from, requestId, expires, body)
+  }
+
+  private duplicateDraftResult(session: string, phone: string, requestId: string) {
+    const status = this.draftReceipt(phone, session, requestId)
+    if (!status) return
+    if (status === 'preparing' || status === 'pending') {
+      // The request was claimed but never confirmed. The write may or may not have happened, so
+      // preserve both drafts and tell the user to check the laptop. Never replay it.
+      this.protect(session, requestId)
+      this.emitDraftResult(session, phone, requestId, 'uncertain', {
+        reason: 'The laptop did not confirm this transfer. Check the laptop before trying again.',
+      })
+      return
+    }
+    if (status === 'ready') {
+      // A prepare token is single-use and was kept in memory; a repeat cannot reissue it.
+      this.emitDraftResult(session, phone, requestId, 'conflict', {
+        reason: 'This transfer was already prepared. Tap Continue on laptop again.',
+      })
+      return
+    }
+    this.emitDraftResult(session, phone, requestId, status, {
+      ...(status === 'conflict' || status === 'unavailable' || status === 'expired'
+        ? { reason: 'This transfer was already answered.' } : {}),
+    })
+  }
+
+  private async draftPrepare(session: string, phone: string, requestId: string, expires: number) {
+    if (!this.claimDraft(phone, session, requestId, 'preparing')) return this.duplicateDraftResult(session, phone, requestId)
+    const eligible = this.draftEligibility(session)
+    if (!eligible.ok) {
+      this.setDraftReceipt(phone, session, requestId, eligible.status)
+      return this.emitDraftResult(session, phone, requestId, eligible.status, {
+        reason: eligible.reason, reason_code: eligible.status,
+      })
+    }
+    const sock = this.composerSocket(session)
+    if (!sock) {
+      this.setDraftReceipt(phone, session, requestId, 'unavailable')
+      return this.emitDraftResult(session, phone, requestId, 'unavailable', {
+        reason: 'Restart this session through Perch to enable Continue on laptop.',
+      })
+    }
+    const reply = await this.composerPost(sock, '/draft/prepare', { expires_at: expires })
+    if (!reply || reply.ok !== true || typeof reply.token !== 'string') {
+      const status = reply?.status === 'conflict' ? 'conflict'
+        : reply?.status === 'expired' ? 'expired' : 'unavailable'
+      this.setDraftReceipt(phone, session, requestId, status)
+      return this.emitDraftResult(session, phone, requestId, status, {
+        reason: typeof reply?.reason === 'string' ? reply.reason : 'The laptop terminal did not answer.',
+        reason_code: status,
+      })
+    }
+    const now = Date.now()
+    for (const [token, record] of this.draftTokens) if (record.expires <= now) this.draftTokens.delete(token)
+    if (this.draftTokens.size >= 32) {
+      const oldest = this.draftTokens.keys().next().value
+      if (oldest) this.draftTokens.delete(oldest)
+    }
+    this.draftTokens.set(reply.token, { phone, session, expires })
+    this.setDraftReceipt(phone, session, requestId, 'ready')
+    this.emitDraftResult(session, phone, requestId, 'ready', {
+      token: reply.token, expires_at: expires, layout: reply.layout,
+    })
+  }
+
+  private async draftTransfer(
+    session: string,
+    phone: string,
+    requestId: string,
+    expires: number,
+    body: Record<string, unknown>,
+  ) {
+    if (!this.claimDraft(phone, session, requestId, 'pending')) return this.duplicateDraftResult(session, phone, requestId)
+    const token = typeof body.token === 'string' ? body.token : ''
+    // The prepare token is single-use and bound to the authenticated phone and session.
+    const record = this.draftTokens.get(token)
+    this.draftTokens.delete(token)
+    if (!record || record.phone !== phone || record.session !== session || record.expires < Date.now()) {
+      this.setDraftReceipt(phone, session, requestId, 'conflict')
+      return this.emitDraftResult(session, phone, requestId, 'conflict', {
+        reason: 'The laptop input changed before the draft arrived.', reason_code: 'conflict',
+      })
+    }
+    const validated = validateTransferText(body.text)
+    if (!validated.ok) {
+      this.setDraftReceipt(phone, session, requestId, 'unavailable')
+      return this.emitDraftResult(session, phone, requestId, 'unavailable', {
+        reason: validated.reason, reason_code: 'invalid_text',
+      })
+    }
+    const eligible = this.draftEligibility(session)
+    if (!eligible.ok) {
+      this.setDraftReceipt(phone, session, requestId, eligible.status)
+      return this.emitDraftResult(session, phone, requestId, eligible.status, {
+        reason: eligible.reason, reason_code: eligible.status,
+      })
+    }
+    const sock = this.composerSocket(session)
+    if (!sock) {
+      this.setDraftReceipt(phone, session, requestId, 'unavailable')
+      return this.emitDraftResult(session, phone, requestId, 'unavailable', {
+        reason: 'Restart this session through Perch to enable Continue on laptop.',
+      })
+    }
+    // Protect before the side effect. A concurrent phone prompt is now held or refused, and a
+    // crash between here and the result leaves the session uncertain rather than open.
+    this.protect(session, requestId)
+    const reply = await this.composerPost(sock, '/draft/transfer', {
+      token, text: validated.text, request_id: requestId, expires_at: expires,
+    })
+    if (!reply) {
+      // The request may or may not have reached the launcher. Never retry or infer failure.
+      this.setDraftReceipt(phone, session, requestId, 'uncertain')
+      return this.emitDraftResult(session, phone, requestId, 'uncertain', {
+        reason: 'The laptop did not confirm the draft. Check the laptop before trying again.',
+        reason_code: 'no_answer',
+      })
+    }
+    const status = typeof reply.status === 'string' ? reply.status : 'uncertain'
+    if (status === 'applied') {
+      this.setDraftReceipt(phone, session, requestId, 'applied')
+      return this.emitDraftResult(session, phone, requestId, 'applied', {
+        revision: typeof reply.revision === 'number' ? reply.revision : undefined,
+      })
+    }
+    if (status === 'uncertain') {
+      this.setDraftReceipt(phone, session, requestId, 'uncertain')
+      return this.emitDraftResult(session, phone, requestId, 'uncertain', {
+        reason: typeof reply.reason === 'string' ? reply.reason : 'Check the laptop before trying again.',
+        reason_code: 'uncertain',
+      })
+    }
+    // A confirmed refusal happened before any write; the ordinary input paths may resume.
+    const confirmed = status === 'conflict' || status === 'expired' || status === 'unavailable'
+    if (confirmed) this.clearProtection(session)
+    const receipt = confirmed ? status : 'uncertain'
+    this.setDraftReceipt(phone, session, requestId, receipt)
+    this.emitDraftResult(session, phone, requestId, receipt, {
+      reason: typeof reply.reason === 'string' ? reply.reason : undefined,
+      reason_code: receipt,
+    })
   }
 
   receive(m: Msg, from?: string) {
+    if (m.type === 'draft_write') { void this.handleDraftWrite(m, from); return }
+    if (m.type === 'draft_result') return
     const body = PREDICTION_RECEIPT_TYPES.has(m.type)
       ? this.predictionReceipt(m.type, (m.body ?? {}) as Record<string, unknown>)
       : m.body
@@ -2271,6 +2520,11 @@ export class Watcher {
         return void this.updateFromPhone(s, m)
       }
       case 'interrupt':
+        if (this.protectedSessions.has(s)) {
+          return this.emit('interrupted', s, {
+            ref: m.id, ok: false, error: 'The laptop has an unsent draft.',
+          })
+        }
         return void this.type(s, ['\x1b']).then((ok) => {
           if (ok) {
             this.setActive(s, false)
@@ -2284,6 +2538,11 @@ export class Watcher {
       case 'command': {
         const text = String(m.body.text)
         if (!COMMAND_RE.test(text)) return this.emit('command_result', s, { ref: m.id, ok: false, error: 'invalid command' })
+        if (this.protectedSessions.has(s)) {
+          return this.emit('command_result', s, {
+            ref: m.id, ok: false, error: 'The laptop has an unsent draft.',
+          })
+        }
         if (!this.canType(s)) return this.emit('command_result', s, { ref: m.id, ok: false, error: 'an approval is open on the laptop' })
         const echo = { text, at: Date.now() }
         this.typed.push(echo)
@@ -2313,16 +2572,22 @@ export class Watcher {
         return
       case 'terminal': {
         if (!m.session_id) return
-        return void this.terminal(m.session_id, m)
+        return void this.terminal(m.session_id, m, from)
       }
       case 'keys': {
         if (!m.session_id) return
-        return void this.terminalKeys(m.session_id, m)
+        return void this.terminalKeys(m.session_id, m, from)
       }
     }
   }
 
   async type(session: string, chunks: string[]) {
+    // A phone-transferred draft owns the input. Let the launcher release it only after it observes
+    // a settled empty composer; never type over the draft.
+    if (this.protectedSessions.has(session)) {
+      await this.releaseProtectionIfEmpty(session, false)
+      if (this.protectedSessions.has(session)) return false
+    }
     const sock = (this.db.query('select keys from sessions where id = ?').get(session) as { keys: string | null } | null)?.keys
     if (!sock) return false
     try {
@@ -2349,15 +2614,178 @@ export class Watcher {
   }
 
   canType(session: string) {
-    return this.canDrive(session) && !this.terminalActive.has(session)
+    return this.canDrive(session) && !this.terminalActive.has(session) && !this.protectedSessions.has(session)
   }
 
   private sessionSocket(session: string) {
     return (this.db.query('select keys from sessions where id = ?').get(session) as { keys: string | null } | null)?.keys ?? null
   }
 
-  private holdTerminal(session: string) {
+  private protect(session: string, requestId: string) {
+    this.protectedSessions.set(session, { requestId, at: Date.now() })
+    if (this.protectionTimers.has(session)) return
+    // The launcher releases protection only when it observes a settled empty input. Keep checking
+    // while a draft is held so queued ordinary messages can resume without a phone action.
+    const timer = setInterval(() => { void this.releaseProtectionIfEmpty(session) }, 2000)
+    timer.unref?.()
+    this.protectionTimers.set(session, timer)
+  }
+
+  /// A watcher restart loses the in-memory protection map while the launcher keeps its own guard.
+  /// Ask each live launcher once so queued prompts wait for the draft to clear instead of failing.
+  async adoptLauncherProtection(): Promise<void> {
+    const rows = this.db.query(
+      `select id from sessions where ended = 0 and composer is not null`,
+    ).all() as { id: string }[]
+    for (const row of rows) {
+      const state = await this.composerState(row.id)
+      if (!state) continue
+      if (state.protected) this.protect(row.id, 'launcher')
+      else this.clearProtection(row.id)
+    }
+  }
+
+  private clearProtection(session: string) {
+    this.protectedSessions.delete(session)
+    const timer = this.protectionTimers.get(session)
+    if (timer) clearInterval(timer)
+    this.protectionTimers.delete(session)
+  }
+
+  /// Clears protection only on the launcher's own settled-empty observation. A missing or
+  /// unreadable launcher keeps the guard: a restart proves nothing about the buffer.
+  private async releaseProtectionIfEmpty(session: string, flush = true) {
+    if (!this.protectedSessions.has(session)) return
+    const state = await this.composerState(session)
+    if (!state || state.state !== 'empty' || state.protected) return
+    this.clearProtection(session)
+    if (flush) void this.flush(session)
+  }
+
+  /// The launcher's read-only composer state. Nil means the launcher is gone or predates the
+  /// composer protocol; callers must treat that as "not proven".
+  private async composerState(session: string): Promise<{ state: string; revision: number; protected: boolean } | null> {
+    const sock = this.composerSocket(session)
+    if (!sock) return null
+    try {
+      const res = await fetch('http://perch/composer', { unix: sock, signal: AbortSignal.timeout(1500) })
+      if (!res.ok) return null
+      const body = (await res.json()) as Record<string, unknown>
+      if (body?.perch_composer !== 1 || typeof body.state !== 'string') return null
+      return {
+        state: body.state,
+        revision: Number(body.revision) || 0,
+        protected: body.protected === true,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  private async composerPost(sock: string, path: string, body: Record<string, unknown>): Promise<Record<string, any> | null> {
+    try {
+      const res = await fetch(`http://perch${path}`, {
+        unix: sock,
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(4000),
+      })
+      const out = (await res.json()) as Record<string, any>
+      return out && typeof out === 'object' ? out : null
+    } catch {
+      return null
+    }
+  }
+
+  /// A result for one phone only. The relay route is gated on protocol 8; direct phones still read
+  /// the row from the outbox. Bodies carry no draft text.
+  private emitDraftResult(session: string, phone: string, requestId: string, status: string, extra: Record<string, unknown> = {}) {
+    if (!this.hasRelayConfig && this.localPhones().length === 0) return
+    const body = { ref: requestId, request_id: requestId, status, ...extra }
+    const m = this.message('draft_result', session, body, false, [phone])
+    // A prepare token is kept in memory only; the durable row carries a receipt instead.
+    this.storeMessage(m, !this.relayTakesDraft(), typeof extra.token === 'string' ? body : undefined)
+  }
+
+  private relayTakesDraft(): boolean {
+    return !this.hasRelayConfig || !this.relayHandshake || this.relayProtocol >= 8
+  }
+
+  private pairedPhone(pub: string | undefined): boolean {
+    if (!pub) return false
+    return (this.phones() ?? []).some((p) => p.pubkey === pub)
+  }
+
+  /// A deadline is validated before any local clamp. Missing, malformed or already-elapsed values
+  /// never authorize work; a far-future value is bounded to 15 seconds.
+  private draftDeadline(raw: unknown): number | null {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null
+    const now = Date.now()
+    if (raw <= now) return null
+    return Math.min(raw, now + 15_000)
+  }
+
+  private draftReceipt(phone: string, session: string, requestId: string): string | null {
+    const row = this.db.query(
+      'select status from draft_receipts where phone = ? and session = ? and request_id = ?',
+    ).get(phone, session, requestId) as { status: string } | null
+    return row?.status ?? null
+  }
+
+  /// Claims a request before its side effect. False means another route already handled it.
+  private claimDraft(phone: string, session: string, requestId: string, status: string): boolean {
+    const result = this.db.run(
+      `insert or ignore into draft_receipts (phone, session, request_id, status, created) values (?, ?, ?, ?, ?)`,
+      [phone, session, requestId, status, Date.now()],
+    )
+    return result.changes === 1
+  }
+
+  private setDraftReceipt(phone: string, session: string, requestId: string, status: string) {
+    this.db.run(
+      `update draft_receipts set status = ? where phone = ? and session = ? and request_id = ?`,
+      [status, phone, session, requestId],
+    )
+    this.db.run('delete from draft_receipts where created < ?', [Date.now() - 10 * 60_000])
+  }
+
+  /// Eligibility common to prepare and transfer. The launcher rechecks the same facts locally;
+  /// this keeps a phone from queueing work that can never run.
+  private draftEligibility(session: string): { ok: true } | { ok: false; status: 'unavailable' | 'conflict'; reason: string } {
+    const row = this.db.query(
+      'select agent, agent_desktop, ended, phone_owned, composer from sessions where id = ?',
+    ).get(session) as { agent: string | null; agent_desktop: number; ended: number; phone_owned: number; composer: string | null } | null
+    if (!row) return { ok: false, status: 'unavailable', reason: 'This session no longer exists.' }
+    if (row.ended) return { ok: false, status: 'unavailable', reason: 'This session has ended.' }
+    if (row.agent_desktop === 1) return { ok: false, status: 'unavailable', reason: 'Continue on laptop is for CLI sessions.' }
+    if (row.phone_owned === 1) {
+      return { ok: false, status: 'unavailable', reason: 'This session was started from the phone; there is no local keyboard.' }
+    }
+    if (!row.composer || !existsSync(row.composer)) {
+      return { ok: false, status: 'unavailable', reason: 'Restart this session through Perch to enable Continue on laptop.' }
+    }
+    const agent = (row.agent ?? 'claude').toLowerCase()
+    if (agent !== 'claude' && agent !== 'codex') {
+      return { ok: false, status: 'unavailable', reason: 'Continue on laptop is available for Claude Code and Codex CLI.' }
+    }
+    if (!this.away) return { ok: false, status: 'unavailable', reason: 'Switch to Away to transfer a draft.' }
+    if (this.terminalActive.has(session)) return { ok: false, status: 'unavailable', reason: 'Close the terminal menu first.' }
+    if (!this.canDrive(session)) return { ok: false, status: 'unavailable', reason: 'An approval or dialog is open on the laptop.' }
+    if (this.active.has(session)) return { ok: false, status: 'unavailable', reason: 'The agent is working; wait for it to finish.' }
+    const queued = this.db.query(
+      `select 1 from inbox where session_id = ? and state in ('queued', 'typing') limit 1`,
+    ).get(session)
+    if (queued) return { ok: false, status: 'unavailable', reason: 'A phone message is waiting for the laptop.' }
+    if (this.protectedSessions.has(session)) {
+      return { ok: false, status: 'conflict', reason: 'The laptop already holds a draft from Perch.' }
+    }
+    return { ok: true }
+  }
+
+  private holdTerminal(session: string, owner: string) {
     this.terminalActive.add(session)
+    this.terminalOwners.set(session, owner)
     const old = this.terminalTimers.get(session)
     if (old) clearTimeout(old)
     this.terminalTimers.set(session, setTimeout(() => this.releaseTerminal(session), this.terminalTtl))
@@ -2365,6 +2793,7 @@ export class Watcher {
 
   private releaseTerminal(session: string) {
     this.terminalActive.delete(session)
+    this.terminalOwners.delete(session)
     const timer = this.terminalTimers.get(session)
     if (timer) clearTimeout(timer)
     this.terminalTimers.delete(session)
@@ -2394,12 +2823,33 @@ export class Watcher {
 
   // Phone → laptop: open/refresh/close the terminal-menu bridge. The screen comes from the
   // `perch claude` launcher; `open` holds queued prompts until `close` (or the TTL).
-  private async terminal(session: string, m: Msg) {
+  private async terminal(session: string, m: Msg, from?: string) {
     const action = String(m.body?.action ?? '')
     if (!['open', 'refresh', 'close'].includes(action)) return
     if (action !== 'close' && this.staleTerminal(m)) return
+    const owner = from ?? ''
+    if (this.terminalActive.has(session) && this.terminalOwners.get(session) !== owner) {
+      // Another phone owns this menu. A close from here must not press keys or release its hold.
+      if (action === 'close') return
+      return this.terminalError(session, m, action, 'Another phone is using the terminal menu.')
+    }
+    // A protected draft owns the input. A close may still release the menu hold, but it must not
+    // press Esc or flush into the draft; open/refresh are refused outright.
+    if (this.protectedSessions.has(session)) {
+      if (action === 'close') {
+        this.releaseTerminal(session)
+        this.emit('terminal_screen', session, { ref: m.id, action: 'close', menu: false })
+        return
+      }
+      return this.terminalError(session, m, action, 'The laptop has an unsent draft.')
+    }
     const sock = this.sessionSocket(session)
     if (action === 'close') {
+      // A close with no matching hold is stale: never read, press Escape or flush on its behalf.
+      if (!this.terminalActive.has(session)) {
+        this.emit('terminal_screen', session, { ref: m.id, action: 'close', menu: false })
+        return
+      }
       if (!sock) {
         this.releaseTerminal(session)
         this.emit('terminal_screen', session, { ref: m.id, action: 'close', menu: false })
@@ -2427,7 +2877,7 @@ export class Watcher {
     if (!sock) return this.terminalError(session, m, action, 'This session has no Perch terminal.')
     if (!this.canDrive(session)) return this.terminalError(session, m, action, 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
     if (action === 'open') {
-      this.holdTerminal(session)
+      this.holdTerminal(session, owner)
       await Bun.sleep(this.terminalOpenDelay) // let the command render its menu
     }
     const snap = await this.screen(sock)
@@ -2444,19 +2894,32 @@ export class Watcher {
 
   // Phone → laptop: named keys only. The screen is re-read after the keys so the sheet can show
   // the new selection; a stale request is ignored so a late relay retry cannot move a menu.
-  private async terminalKeys(session: string, m: Msg) {
+  private async terminalKeys(session: string, m: Msg, from?: string) {
     if (this.staleTerminal(m)) return
     const sock = this.sessionSocket(session)
     if (!sock) return this.terminalError(session, m, 'keys', 'This session has no Perch terminal.')
+    if (this.protectedSessions.has(session)) {
+      return this.terminalError(session, m, 'keys', 'The laptop has an unsent draft.')
+    }
     if (!this.terminalActive.has(session)) return this.terminalError(session, m, 'keys', 'Open the terminal menu first.')
+    const owner = from ?? ''
+    if (this.terminalOwners.get(session) !== owner) {
+      return this.terminalError(session, m, 'keys', 'Another phone is using the terminal menu.')
+    }
     if (!this.canDrive(session)) return this.terminalError(session, m, 'keys', 'Switch to Away (or close the dialog on the laptop) to use the terminal menu.')
     const names = Array.isArray(m.body?.keys)
       ? m.body.keys.filter((k: unknown): k is string => typeof k === 'string').slice(0, 20)
       : []
     if (!names.length) return this.terminalError(session, m, 'keys', 'No keys were sent.')
+    // Enter/Escape can dismiss the menu. Never send a key after the one that closes it, or the
+    // rest of the batch would land in the composer.
+    const stop = names.findIndex((k: string) => k === 'enter' || k === 'escape')
+    const batch = stop >= 0 ? names.slice(0, stop + 1) : names
     const before = await this.screen(sock)
     const appCursor = before?.appCursor === true
-    for (const name of names) {
+    for (const name of batch) {
+      // Ownership is rechecked for every key, including Enter.
+      if (this.terminalOwners.get(session) !== owner) break
       const bytes = terminalKey(name, appCursor)
       if (!bytes) continue
       if (!(await this.type(session, [bytes]))) return this.terminalError(session, m, 'keys', 'The laptop terminal is gone.')
@@ -2518,6 +2981,16 @@ export class Watcher {
     let from = 0
     try { if (path) from = statSync(path).size } catch {}
     if (!(await this.type(session, [paste(text), '\r']))) {
+      // A launcher holding a transferred draft refuses writes. After a watcher restart the map is
+      // empty, so re-adopt the launcher's guard and keep the message queued rather than reporting
+      // a false "session ended" and marking it failed.
+      const state = await this.composerState(session)
+      if (state?.protected) {
+        this.typed.splice(this.typed.indexOf(echo), 1)
+        mark('queued')
+        this.protect(session, 'launcher')
+        return
+      }
       const row = this.db.query('select keys, agent_desktop, ended from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number; ended: number } | null
       return fail(row && row.ended === 0 && row.keys === null && row.agent_desktop === 1
         ? 'desktop session does not accept typed prompts'
@@ -2968,8 +3441,11 @@ export class Watcher {
     }[]
     const ttlMs = 7 * 86_400_000
     for (const row of rows) {
+      let seqId = ''
+      try { seqId = String(JSON.parse(row.json)?.id ?? '') } catch {}
       if (row.created > 0 && nowMs - row.created >= ttlMs) {
         this.db.run('delete from outbox where seq = ?', [row.seq])
+        if (seqId) this.transientBodies.delete(seqId)
         continue
       }
       let to: string[] = []
@@ -2983,6 +3459,7 @@ export class Watcher {
       const localSatisfied = relevantLocal.every((p) => (cursors.get(p.pubkey) ?? p.baseline) >= row.seq)
       if (relaySatisfied && localSatisfied) {
         this.db.run('delete from outbox where seq = ?', [row.seq])
+        if (seqId) this.transientBodies.delete(seqId)
       }
     }
   }
@@ -3009,7 +3486,7 @@ export class Watcher {
         : (this.db.query('select seq, id, json from outbox where relay_acked = 0 order by seq limit 100').all() as { seq: number; id: string; json: string }[])
       const outbox: any[] = []
       for (const r of rawRows) {
-        const m: Msg = JSON.parse(r.json)
+        const m: Msg = this.outboxMessage(r.json)
         // An old relay drops this type without acknowledging it; retrying would spin the sync
         // loop forever. Direct phones still read the row from the outbox.
         if (m.type === 'update_progress' && !this.relayTakesProgress()) {
@@ -3037,12 +3514,71 @@ export class Watcher {
       const direct = this.directPort && addrs.length ? { port: this.directPort, addrs } : null
       try {
         const cursorToken = this.get('cursor_token')
-        const res = await relayFetch(`${cfg.server}/v1/sync`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ machine: cfg.machine ?? hostname(), pubkey: keys.pub, e2e: E2E_VERSION, version: VERSION, protocol: PROTOCOL, ...(this.clientUpdate ? { update: this.clientUpdate } : {}), ...(this.startCapability() ? { session_start: this.startCapability() } : {}), after: Number(this.get('cursor') ?? 0), ...(cursorToken ? { cursor_token: cursorToken } : {}), outbox, wait: polling ? 25 : 0, direct }),
-          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(40_000)]),
-        })
+        // Upload gzip is scoped to the exact endpoint and credentials in memory; a new relay or
+        // pairing starts with identity until its first successful response proves support.
+        const uploadScope = `${cfg.server}\n${cfg.token}`
+        if (this.relayUploadScope !== uploadScope) {
+          this.relayUploadScope = uploadScope
+          this.relayUploadUntil = 0
+        }
+        const baseBody = {
+          machine: cfg.machine ?? hostname(), pubkey: keys.pub, e2e: E2E_VERSION, version: VERSION, protocol: PROTOCOL,
+          ...(this.clientUpdate ? { update: this.clientUpdate } : {}),
+          ...(this.startCapability() ? { session_start: this.startCapability() } : {}),
+          after: Number(this.get('cursor') ?? 0),
+          ...(cursorToken ? { cursor_token: cursorToken } : {}),
+          wait: polling ? 25 : 0, direct,
+        }
+        const attempt = async (rows: any[], gzip: boolean) => {
+          const text = JSON.stringify({ ...baseBody, outbox: rows })
+          const headers: Record<string, string> = {
+            authorization: `Bearer ${cfg.token}`,
+            'content-type': 'application/json',
+            // Response compression is independent of upload support.
+            'accept-encoding': 'gzip, identity',
+          }
+          let body: any = text
+          let usedGzip = false
+          const identityBytes = Buffer.byteLength(text)
+          if (gzip && this.relayUploadUntil > Date.now() && identityBytes >= GZIP_THRESHOLD && identityBytes <= 5 * 1024 * 1024) {
+            const compressed = await gzipBytes(Buffer.from(text))
+            if (compressed.length <= 5 * 1024 * 1024 && gzipSavesEnough(identityBytes, compressed.length)) {
+              body = compressed
+              usedGzip = true
+              headers['content-encoding'] = 'gzip'
+            }
+          }
+          const res = await relayFetch(`${cfg.server}/v1/sync`, {
+            method: 'POST',
+            headers,
+            body,
+            signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(40_000)]),
+          })
+          return { res, gzipped: usedGzip }
+        }
+        let rows = outbox
+        let allowGzip = true
+        let res: Response
+        for (;;) {
+          let sent = await attempt(rows, allowGzip)
+          // An old relay's generic JSON parser sees gzip as invalid JSON and answers 400. The
+          // request was not processed, so retry the same logical rows once with identity.
+          if (sent.gzipped && !sent.res.ok && [400, 404, 415].includes(sent.res.status)) {
+            this.relayUploadUntil = 0
+            sent = await attempt(rows, false)
+          }
+          // Too large: send a smaller ordered prefix now; the remaining rows stay queued.
+          if (sent.res.status === 413 && rows.length > 1) {
+            rows = rows.slice(0, Math.ceil(rows.length / 2))
+            allowGzip = this.relayUploadUntil > Date.now()
+            continue
+          }
+          res = sent.res
+          break
+        }
+        const upload = res.headers.get('x-perch-sync-upload')
+        const supportsUpload = upload?.split(',').some((t) => t.trim().toLowerCase() === 'gzip-v1') ?? false
+        this.relayUploadUntil = supportsUpload ? Date.now() + 5 * 60_000 : 0
         if (!res.ok) throw new Error(`sync HTTP ${res.status}`)
         const {
           acked, inbox, cursor, phones: listed, cursor_token: nextToken,
@@ -3115,7 +3651,7 @@ export type DirectInfo = { port: number; addrs: DirectAddr[] }
 const DIRECT_TYPES = new Set([
   'prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys',
   'start_session', 'end_session', 'get_start_config', 'set_start_config',
-  'prediction_request', 'prediction_cancel',
+  'prediction_request', 'prediction_cancel', 'draft_write',
 ])
 
 /// Private IPv4 addresses a phone can reach directly. Loopback, link-local and public addresses
@@ -3233,6 +3769,158 @@ export function directHandler(
     ...(w.clientUpdate ? { update: w.clientUpdate } : {}),
     ...(w.startCapability() ? { session_start: w.startCapability() } : {}),
   })
+
+  // Direct sync and the newer gzip upload route share authentication and delivery. The old route
+  // stays identity-only so a decompressor is never added behind an existing proof format.
+  const DIRECT_SYNC_MAX = 1_048_576
+
+  const handleDirectSync = async (req: Request, path: string, nowMs: number, now: number): Promise<Response> => {
+    const gzipRoute = path === '/v1/direct/sync/gzip'
+    const phone = req.headers.get('x-perch-phone') ?? ''
+    const ts = req.headers.get('x-perch-ts') ?? ''
+    const nonce = req.headers.get('x-perch-nonce') ?? ''
+    const auth = req.headers.get('x-perch-auth') ?? ''
+    const stamp = Number(ts)
+    if (!isPub(phone) || !/^\d+$/.test(ts) || !nonce || nonce.length > 64 || Math.abs(now - stamp) > 60)
+      return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+    const phones = w.phones()
+    if (!phones?.some((p) => p.pubkey === phone)) return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+    const key = opts.keys.directKey(phone)
+    const nonceId = `${phone}\n${nonce}`
+    let body: any
+
+    if (gzipRoute) {
+      // Only the new route decodes a compressed body, and only a single gzip member.
+      if (parseContentEncoding(req.headers.get('content-encoding')) !== 'gzip')
+        return Response.json({ error: 'unsupported content encoding' }, { status: 415 })
+      const wire = await readBoundedBody(req, DIRECT_SYNC_MAX)
+      if (!wire.ok) return Response.json({ error: wire.status === 413 ? 'too large' : 'bad body' }, { status: wire.status })
+      // The proof covers exactly the bytes that were transmitted, before any inflation.
+      if (!sameProof(auth, directRequestProof(key, 'POST', path, ts, nonce, wire.bytes)))
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+      if ((seen.get(nonceId) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
+
+      let decoded: Uint8Array
+      try {
+        decoded = ungzipSingleMember(wire.bytes, DIRECT_SYNC_MAX)
+      } catch (e) {
+        if (e instanceof GzipDecodeError)
+          return Response.json({ error: e.status === 413 ? 'too large' : 'bad gzip' }, { status: e.status })
+        return Response.json({ error: 'bad gzip' }, { status: 400 })
+      }
+      const text = decodeUtf8(decoded)
+      if (text === null) return Response.json({ error: 'bad json' }, { status: 400 })
+      try { body = JSON.parse(text) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
+      if (body == null || typeof body !== 'object') return Response.json({ error: 'bad json' }, { status: 400 })
+    } else {
+      // The existing route accepts ordinary JSON only. Sending gzip here is a client bug (or a
+      // downgraded watcher's fallback), never something to guess at.
+      if (parseContentEncoding(req.headers.get('content-encoding')) !== 'identity')
+        return Response.json({ error: 'unsupported content encoding' }, { status: 415 })
+      const raw = await req.text()
+      if (raw.length > DIRECT_SYNC_MAX) return Response.json({ error: 'too large' }, { status: 413 })
+      if (!sameProof(auth, directRequestProof(key, 'POST', path, ts, nonce, raw)))
+        return Response.json({ error: 'unauthorized' }, { status: 401 })
+      if ((seen.get(nonceId) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
+      try { body = JSON.parse(raw) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
+      if (body == null || typeof body !== 'object') return Response.json({ error: 'bad json' }, { status: 400 })
+    }
+
+    const accept = parseAcceptEncoding(req.headers.get('accept-encoding'))
+    // Nothing acceptable: refuse before any message, cursor or nonce side effect.
+    if (!acceptable(accept)) return identityJson({ error: 'not acceptable' }, 406)
+    // A decoded, acceptable request consumes its nonce only now, so malformed or refused
+    // requests cannot burn a client's nonce before any effect.
+    recordNonce(nonceId, now)
+
+    const phoneKeys = phones.map((p) => p.pubkey)
+    const acked: string[] = []
+    for (const m of Array.isArray(body.outbox) ? body.outbox.slice(0, 100) : []) {
+      if (!m || typeof m.id !== 'string' || m.id.length > 64 || !DIRECT_TYPES.has(m.type)) continue
+      // One exact pairing: a machine_id, when present, must match this laptop's relay id or local direct id;
+      // the name is only the legacy fallback for old phones.
+      if (m.machine_id != null) {
+        if (m.machine_id !== w.machineId && m.machine_id !== w.directId) continue
+      } else if (m.machine !== opts.machine) continue
+      if (m.session_id != null && typeof m.session_id !== 'string') continue
+      const opened = opts.keys.openMessageFrom('down', m, phoneKeys)
+      // The direct HTTP signer must equal the sealed sender. Without this, one paired phone could
+      // replay another phone's relay ciphertext through its own authenticated connection.
+      if (!opened || opened.from !== phone) continue
+      try { w.receive(opened, opened.from) } catch { continue }
+      acked.push(m.id)
+    }
+
+    const localRow = w.db.query(
+      'select baseline from paired_phones where pubkey = ? and revoked = 0',
+    ).get(phone) as { baseline: number } | null
+    const rawAfter = Number(body.after) || 0
+    const after = localRow ? Math.max(rawAfter, localRow.baseline) : rawAfter
+    if (localRow) {
+      w.db.run(
+        `insert into phone_cursors (pubkey, cursor) values (?, ?)
+         on conflict(pubkey) do update set cursor = max(cursor, excluded.cursor)`,
+        [phone, after],
+      )
+      w.db.run('update paired_phones set last_seen = ? where pubkey = ?', [nowMs, phone])
+      w.pruneOutbox(nowMs)
+    }
+
+    const wait = Math.min(Number(body.wait) || 0, 25)
+    const routingId = w.routingId()
+    // The relay adds `machine` to every up-message it stores; direct rows carry no such field, so
+    // add it here too. The phone groups sessions and routes prompts by it.
+    const read = (from = after) => {
+      let cursor = from
+      const inbox: any[] = []
+      const rows = w.db.query('select seq, json from outbox where seq > ? order by seq limit 100').all(from) as { seq: number; json: string }[]
+      for (const row of rows) {
+        cursor = row.seq
+        const m = w.outboxMessage(row.json)
+        if (Array.isArray(m.to) && m.to.length && !m.to.includes(phone)) continue
+        inbox.push({
+          ...opts.keys.sealMessage('up', m, [phone], w.formatFor([phone])),
+          machine: opts.machine,
+          machine_id: routingId,
+        })
+      }
+      return { inbox, cursor }
+    }
+
+    let result = read()
+    if (!result.inbox.length && wait > 0) {
+      if ((active.get(phone) ?? 0) >= 4) return Response.json({ error: 'too many waiters' }, { status: 429 })
+      active.set(phone, (active.get(phone) ?? 0) + 1)
+      try {
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(timer); w.directWaiters.delete(done); resolve() }
+          const timer = setTimeout(done, wait * 1000)
+          w.directWaiters.add(done)
+          req.signal.addEventListener('abort', done)
+        })
+        // Re-check authorization after wakeup: a revoked phone must get 401 immediately.
+        if (!w.phones()?.some((p) => p.pubkey === phone)) {
+          return Response.json({ error: 'unauthorized' }, { status: 401 })
+        }
+        // Rows addressed to another phone were already skipped by the first read; resume after
+        // them instead of scanning that range again.
+        result = read(result.cursor)
+      } finally {
+        const left = (active.get(phone) ?? 1) - 1
+        if (left > 0) active.set(phone, left)
+        else active.delete(phone)
+      }
+    }
+
+    const responseObj: any = { acked, inbox: result.inbox, cursor: result.cursor, machine: machineInfo() }
+    // The capability is authenticated by the signed identity response, not by a header. Only a
+    // client that asked on the identity route sees it, and only once the response proof checks.
+    if (!gzipRoute && body.want_upload_gzip_v1 === true) responseObj.upload_gzip_v1 = true
+    const payload = JSON.stringify(responseObj)
+    return syncJsonResponse(payload, accept, { 'x-perch-auth': directResponseProof(key, nonce, payload) })
+  }
 
   return async (req: Request, peer: string | null): Promise<Response> => {
     if (!peer || !isPrivatePeer(peer)) return Response.json({ error: 'forbidden' }, { status: 403 })
@@ -3392,114 +4080,9 @@ export function directHandler(
       })
     }
 
-    if (req.method !== 'POST' || path !== '/v1/direct/sync') return Response.json({ error: 'not found' }, { status: 404 })
-
-    const phone = req.headers.get('x-perch-phone') ?? ''
-    const ts = req.headers.get('x-perch-ts') ?? ''
-    const nonce = req.headers.get('x-perch-nonce') ?? ''
-    const auth = req.headers.get('x-perch-auth') ?? ''
-    const stamp = Number(ts)
-    if (!isPub(phone) || !/^\d+$/.test(ts) || !nonce || nonce.length > 64 || Math.abs(now - stamp) > 60)
-      return Response.json({ error: 'unauthorized' }, { status: 401 })
-
-    const phones = w.phones()
-    if (!phones?.some((p) => p.pubkey === phone)) return Response.json({ error: 'unauthorized' }, { status: 401 })
-
-    const raw = await req.text()
-    if (raw.length > 1_048_576) return Response.json({ error: 'too large' }, { status: 413 })
-    const key = opts.keys.directKey(phone)
-    if (!sameProof(auth, directRequestProof(key, 'POST', path, ts, nonce, raw)))
-      return Response.json({ error: 'unauthorized' }, { status: 401 })
-
-    const id = `${phone}\n${nonce}`
-    if ((seen.get(id) ?? 0) > now) return Response.json({ error: 'unauthorized' }, { status: 401 })
-    recordNonce(id, now)
-
-    let body: any
-    try { body = JSON.parse(raw) } catch { return Response.json({ error: 'bad json' }, { status: 400 }) }
-
-    const phoneKeys = phones.map((p) => p.pubkey)
-    const acked: string[] = []
-    for (const m of Array.isArray(body.outbox) ? body.outbox.slice(0, 100) : []) {
-      if (!m || typeof m.id !== 'string' || m.id.length > 64 || !DIRECT_TYPES.has(m.type)) continue
-      // One exact pairing: a machine_id, when present, must match this laptop's relay id or local direct id;
-      // the name is only the legacy fallback for old phones.
-      if (m.machine_id != null) {
-        if (m.machine_id !== w.machineId && m.machine_id !== w.directId) continue
-      } else if (m.machine !== opts.machine) continue
-      if (m.session_id != null && typeof m.session_id !== 'string') continue
-      const opened = opts.keys.openMessageFrom('down', m, phoneKeys)
-      if (!opened) continue
-      try { w.receive(opened, opened.from) } catch { continue }
-      acked.push(m.id)
-    }
-
-    const localRow = w.db.query(
-      'select baseline from paired_phones where pubkey = ? and revoked = 0',
-    ).get(phone) as { baseline: number } | null
-    const rawAfter = Number(body.after) || 0
-    const after = localRow ? Math.max(rawAfter, localRow.baseline) : rawAfter
-    if (localRow) {
-      w.db.run(
-        `insert into phone_cursors (pubkey, cursor) values (?, ?)
-         on conflict(pubkey) do update set cursor = max(cursor, excluded.cursor)`,
-        [phone, after],
-      )
-      w.db.run('update paired_phones set last_seen = ? where pubkey = ?', [nowMs, phone])
-      w.pruneOutbox(nowMs)
-    }
-
-    const wait = Math.min(Number(body.wait) || 0, 25)
-    const routingId = w.routingId()
-    // The relay adds `machine` to every up-message it stores; direct rows carry no such field, so
-    // add it here too. The phone groups sessions and routes prompts by it.
-    const read = (from = after) => {
-      let cursor = from
-      const inbox: any[] = []
-      const rows = w.db.query('select seq, json from outbox where seq > ? order by seq limit 100').all(from) as { seq: number; json: string }[]
-      for (const row of rows) {
-        cursor = row.seq
-        const m = JSON.parse(row.json)
-        if (Array.isArray(m.to) && m.to.length && !m.to.includes(phone)) continue
-        inbox.push({
-          ...opts.keys.sealMessage('up', m, [phone], w.formatFor([phone])),
-          machine: opts.machine,
-          machine_id: routingId,
-        })
-      }
-      return { inbox, cursor }
-    }
-
-    let result = read()
-    if (!result.inbox.length && wait > 0) {
-      if ((active.get(phone) ?? 0) >= 4) return Response.json({ error: 'too many waiters' }, { status: 429 })
-      active.set(phone, (active.get(phone) ?? 0) + 1)
-      try {
-        await new Promise<void>((resolve) => {
-          const done = () => { clearTimeout(timer); w.directWaiters.delete(done); resolve() }
-          const timer = setTimeout(done, wait * 1000)
-          w.directWaiters.add(done)
-          req.signal.addEventListener('abort', done)
-        })
-        // Re-check authorization after wakeup: a revoked phone must get 401 immediately.
-        if (!w.phones()?.some((p) => p.pubkey === phone)) {
-          return Response.json({ error: 'unauthorized' }, { status: 401 })
-        }
-        // Rows addressed to another phone were already skipped by the first read; resume after
-        // them instead of scanning that range again.
-        result = read(result.cursor)
-      } finally {
-        const left = (active.get(phone) ?? 1) - 1
-        if (left > 0) active.set(phone, left)
-        else active.delete(phone)
-      }
-    }
-
-    const payload = JSON.stringify({ acked, inbox: result.inbox, cursor: result.cursor, machine: machineInfo() })
-    return new Response(payload, {
-      status: 200,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'x-perch-auth': directResponseProof(key, nonce, payload) },
-    })
+    if (req.method !== 'POST' || (path !== '/v1/direct/sync' && path !== '/v1/direct/sync/gzip'))
+      return Response.json({ error: 'not found' }, { status: 404 })
+    return handleDirectSync(req, path, nowMs, now)
   }
 }
 
@@ -3795,6 +4378,8 @@ if (launchedAsWatcher) {
   const cfgPath = `${HOME}/config.json`
   const w = new Watcher(`${HOME}/perch.db`, { hasRelayConfig: false })
   w.reconcile()
+  // The launcher owns draft protection across a watcher restart; re-adopt it before prompts flow.
+  void w.adoptLauncherProtection()
   try { const saved = w.get('client_update'); if (saved) w.clientUpdate = JSON.parse(saved) } catch {}
   void w.checkForUpdate()
   setInterval(() => void w.checkForUpdate(), 6 * 3600_000)
