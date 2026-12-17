@@ -524,7 +524,7 @@ export class Watcher {
   // Recorded before typing (Claude's echo can beat the keystrokes back to us) and matched for a
   // while, since a busy agent only submits queued input at its next tool call.
   // ponytail: in memory, so a watcher restart can mirror one typed prompt back
-  typed: { text: string; at: number }[] = []
+  typed: { text: string; at: number; session?: string }[] = []
   // Prompts the agent's own prompt hook confirmed (for agents whose transcript lags).
   confirmed: { session: string; text: string; at: number }[] = []
   // The user prompt that started each session's current turn. Agents whose prompt hook fires again
@@ -600,7 +600,7 @@ export class Watcher {
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
-      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1);
+      create table if not exists sessions (id text primary key, cwd text, keys text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer);
       create table if not exists pending_perms (
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
@@ -643,6 +643,9 @@ export class Watcher {
     // Desktop sessions stay off the phone until real activity: the app's own model requests
     // (prompt suggestions) open hook threads that must not become session cards.
     if (!sessionCols.has('announced')) this.db.run('alter table sessions add column announced integer not null default 1')
+    // Last capability advertised for this session, so installing a sidecar or a CLI can refresh
+    // the phone without waiting for the desktop app to start a new conversation.
+    if (!sessionCols.has('can_receive')) this.db.run('alter table sessions add column can_receive integer')
 
     const permCols = new Set(
       (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
@@ -723,6 +726,7 @@ export class Watcher {
         machine: this.machine ?? hostname(),
         agent: s.agent ?? 'claude',
         agent_desktop: s.agent_desktop === 1,
+        can_receive_prompts: this.canReceivePrompts(s.agent, s.agent_desktop === 1),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
@@ -859,19 +863,30 @@ export class Watcher {
     // request (a suggested next message), which must never become a card. A real prompt or tool
     // announces it through `announce()`.
     const announced = existing ? existing.announced === 1 : !agentDesktop
+    const canReceive = this.canReceivePrompts(agentName, agentDesktop) ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced)
-        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?)`,
-      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0],
+        (id, cwd, keys, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive)
+        values (?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?)`,
+      [session_id, cwd, keys, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive],
     )
     if (announced) {
       this.emit('session_start', session_id, {
         cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
+        can_receive_prompts: canReceive === 1,
       })
       this.refreshCommands(session_id, cwd, true)
     }
     this.resolvePendingStart(keys, session_id, cwd)
+  }
+
+  /// Whether phone prompts can actually reach this session. CLI sessions are typed into their
+  /// PTY; a desktop session needs an adapter that can queue a prompt through the app itself.
+  canReceivePrompts(agent: string | null, agentDesktop: boolean): boolean {
+    if (!agentDesktop) return true
+    const adapter = getAdapter(agent)
+    return adapter?.sendDesktopPrompt != null &&
+      adapter.desktopPromptAvailable?.({ homeDir: this.home, perchHome: this.perchHome }) !== false
   }
 
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
@@ -880,11 +895,32 @@ export class Watcher {
     const row = this.db.query('select cwd, agent, agent_desktop, announced from sessions where id = ?')
       .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number } | null
     if (!row || row.announced === 1) return
-    this.db.run('update sessions set announced = 1 where id = ?', [session_id])
+    const canReceive = this.canReceivePrompts(row.agent, row.agent_desktop === 1) ? 1 : 0
+    this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [canReceive, session_id])
     this.emit('session_start', session_id, {
       cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude', agent_desktop: row.agent_desktop === 1,
+      can_receive_prompts: canReceive === 1,
     })
     this.refreshCommands(session_id, row.cwd, true)
+  }
+
+  /// Re-advertises a desktop session when its delivery capability changed (a sidecar was installed,
+  /// a queue-capable Codex CLI appeared). The app otherwise keeps the read-only notice forever,
+  /// because `session_start` is the only message that carries capabilities.
+  refreshCapabilities() {
+    const rows = this.db.query(
+      `select id, cwd, agent, can_receive from sessions
+        where ended = 0 and announced = 1 and agent_desktop = 1`,
+    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null }[]
+    for (const r of rows) {
+      const canReceive = this.canReceivePrompts(r.agent, true) ? 1 : 0
+      if (r.can_receive === canReceive) continue
+      this.db.run('update sessions set can_receive = ? where id = ?', [canReceive, r.id])
+      this.emit('session_start', r.id, {
+        cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'claude',
+        agent_desktop: true, can_receive_prompts: canReceive === 1,
+      })
+    }
   }
 
   // One `perch claude` terminal runs one conversation at a time. `/resume` (or `/clear`) switches
@@ -1063,6 +1099,7 @@ export class Watcher {
     const cleanPrompt = (s: string) => oneLine(s.replace(/<\/?USER_REQUEST>/gi, ''))
     const now = Date.now()
     const i = this.typed.findIndex((t) => now - t.at < 30 * 60_000 &&
+      (t.session === undefined || t.session === session_id) &&
       (t.text === text || cleanPrompt(t.text) === cleanPrompt(text)))
     if (i >= 0) {
       this.typed.splice(i, 1) // this one came from the phone
@@ -1781,6 +1818,11 @@ export class Watcher {
   // Deliver queued phone messages by typing them into the session, like the user would.
   // Claude Code queues typed input natively: mid-turn it lands after the current tool call.
   async flush(session: string) {
+    const sessionInfo = this.db.query('select agent, agent_desktop, ended from sessions where id = ?')
+      .get(session) as { agent: string | null; agent_desktop: number; ended: number } | null
+    // Desktop apps have no PTY. A supported adapter queues the prompt through the app's own
+    // interface instead; unsupported ones still fail visibly.
+    if (sessionInfo?.agent_desktop === 1) return this.flushDesktop(session, sessionInfo.agent, sessionInfo.ended === 1)
     if (!this.canType(session)) return // Home mode or an open dialog: keep waiting
     const rows = this.db.query(`select id, body from inbox where session_id = ? and state = 'queued' order by rowid`).all(session) as { id: string; body: string }[]
     if (!rows.length) return
@@ -1846,6 +1888,108 @@ export class Watcher {
       if (ti >= 0) this.typed.splice(ti, 1) // no prompt hook will arrive to consume it
     }
     this.emit('delivered', session, { ids })
+  }
+
+  // Desktop delivery: hand each queued prompt to the app's own queue, in order. The queue command
+  // succeeding is the acknowledgment; the agent may consume it seconds or minutes later, and its
+  // normal prompt hook confirms the turn. The pre-recorded `typed` echo keeps that hook from
+  // duplicating the bubble on the phone.
+  private async flushDesktop(session: string, agent: string | null, ended: boolean) {
+    if (!this.canDrive(session)) return // Home mode or an open approval: keep waiting
+    const rows = this.db.query(`select id, body from inbox where session_id = ? and state = 'queued' order by rowid`)
+      .all(session) as { id: string; body: string }[]
+    if (!rows.length) return
+    const ids = rows.map((r) => r.id)
+    const markAll = (state: string) =>
+      this.db.run(`update inbox set state = ? where id in (${ids.map(() => '?').join()})`, [state, ...ids])
+    if (ended) {
+      markAll('failed')
+      this.emit('delivery_failed', session, { ids, error: 'session ended' }, this.away)
+      return
+    }
+    const adapter = getAdapter(agent)
+    const send = adapter?.sendDesktopPrompt
+    if (!send) {
+      markAll('failed')
+      this.emit('delivery_failed', session, {
+        ids, error: 'this desktop app does not accept prompts from Perch',
+      }, this.away)
+      return
+    }
+    markAll('typing') // claim synchronously so a concurrent flush cannot queue these twice
+    const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as
+      { cwd: string | null } | null)?.cwd ?? null
+    const capable = (this.phones() ?? []).filter((p) => p.phone_echo === 1 || p.phone_echo === true)
+    const to = capable.map((p) => p.pubkey)
+    const delivered: string[] = []
+    const failed: string[] = []
+    let error = ''
+    for (const r of rows) {
+      let text = ''
+      try { text = String(JSON.parse(r.body).text ?? '') } catch {}
+      if (!text) { failed.push(r.id); continue }
+      const echo = { text, at: Date.now(), session }
+      this.typed.push(echo)
+      if (this.typed.length > 20) this.typed.shift()
+      let res: { ok: boolean; error?: string }
+      try {
+        res = await send({
+          sessionId: session, text, ...(cwd ? { cwd } : {}),
+          homeDir: this.home, perchHome: this.perchHome,
+        })
+      } catch (e) {
+        res = { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+      if (!res.ok) {
+        const i = this.typed.indexOf(echo)
+        if (i >= 0) this.typed.splice(i, 1) // no hook will arrive for this one
+        failed.push(r.id)
+        if (!error && res.error) error = res.error
+        continue
+      }
+      this.db.run(`update inbox set state = 'delivered' where id = ?`, [r.id])
+      delivered.push(r.id)
+      // Same echo suppression as typed prompts: phones that dedupe their own bubble still get the
+      // canonical laptop-side prompt, and other phones see who sent it.
+      if (to.length) this.emit('user_prompt', session, { cwd, text, phone_msg_id: r.id }, false, to)
+    }
+    if (failed.length) {
+      this.emit('delivery_failed', session, {
+        ids: failed, error: error || 'the desktop app did not accept the message',
+      }, this.away)
+    }
+    if (delivered.length) this.emit('delivered', session, { ids: delivered })
+  }
+
+  /// A watcher restart during a desktop send leaves rows claimed as `typing`. The app may or may
+  /// not have received them, so fail them visibly instead of resending and risking a duplicate.
+  recoverDesktopDeliveries() {
+    const rows = this.db.query(
+      `select i.id, i.session_id from inbox i join sessions s on s.id = i.session_id
+        where i.state = 'typing' and s.agent_desktop = 1`,
+    ).all() as { id: string; session_id: string }[]
+    const bySession = new Map<string, string[]>()
+    for (const r of rows) {
+      const list = bySession.get(r.session_id) ?? []
+      list.push(r.id)
+      bySession.set(r.session_id, list)
+    }
+    for (const [session, ids] of bySession) {
+      this.db.run(
+        `update inbox set state = 'failed' where id in (${ids.map(() => '?').join()})`,
+        ids,
+      )
+      this.emit('delivery_failed', session, {
+        ids, error: 'The laptop restarted while sending; this message may not have been delivered.',
+      }, this.away)
+    }
+    // Messages still queued from before the restart have no ambiguity: deliver them, unless the
+    // session is at Home with no other trigger coming.
+    const queued = this.db.query(
+      `select distinct i.session_id session_id from inbox i join sessions s on s.id = i.session_id
+        where i.state = 'queued' and s.agent_desktop = 1 and s.ended = 0`,
+    ).all() as { session_id: string }[]
+    for (const r of queued) void this.flush(r.session_id)
   }
 
   acceptWait = 3000 // ms to wait for Claude Code to record a typed message
@@ -2834,7 +2978,8 @@ if (import.meta.main) {
   w.recoverPermissions()
   setInterval(() => w.expireStalePermissions(), 5_000)
   // A launcher can exit without a SessionEnd hook; notice dead sockets and idle desktop sessions.
-  setInterval(() => w.reconcile(), 60_000)
+  // The same pass picks up a newly installed sidecar or Codex CLI for already-announced chats.
+  setInterval(() => { w.reconcile(); w.refreshCapabilities() }, 60_000)
 
   const shutdown = () => {
     try { w.directService?.stop() } catch {}
@@ -2861,6 +3006,9 @@ if (import.meta.main) {
     }
   }
   bootLocal()
+  // Relay/local reachability is known now, so recovered delivery failures can reach the phone.
+  w.recoverDesktopDeliveries()
+  w.refreshCapabilities()
 
   serve(w)
   chmodSync(SOCK, 0o600) // only this user can inject prompts
