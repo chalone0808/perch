@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // perch claude [args...]       start claude with phone hooks attached (this launch only)
-// perch codex [args...|install|uninstall]        start Codex CLI in a Perch PTY, or install user hooks (also covers Codex Desktop)
+// perch codex [args...|install|uninstall]        start Codex CLI in a Perch PTY, or install user hooks (also covers the ChatGPT app)
 // perch agy [args...|install|uninstall]          start Antigravity CLI (agy) in a Perch PTY, or install user hooks
 // perch antigravity [install|uninstall]          install/remove global hooks for Antigravity IDE / 2.0 (desktop, no PTY)
 // perch pair <server> <code>    connect this laptop to a relay (code from the phone: Settings -> Add a Laptop)
@@ -41,7 +41,7 @@ const permissionTimeout = (() => {
   return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MAX_HOOK_TIMEOUT) : 7 * 24 * 3600
 })()
 // Keep this path stable across client layouts: it is written into agent hook configs, and
-// changing it can invalidate a Codex Desktop hook trust approval. The root shim forwards to src/.
+// changing it can invalidate a ChatGPT app hook trust approval. The root shim forwards to src/.
 const hookScriptPath = new URL('../hook.ts', import.meta.url).pathname
 const call = (path: string, body?: unknown) =>
   fetch(`http://perch${path}`, { unix: SOCK, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) })
@@ -399,7 +399,7 @@ async function handleAdapterCommand(adapter: AgentAdapter, cmdArgs: string[]) {
       }
     }
     if (adapter.id === 'codex') {
-      console.log('Trust the Perch hooks the first time: Codex CLI shows them in /hooks, Codex Desktop in app settings.')
+      console.log('Trust the Perch hooks the first time: Codex CLI shows them in /hooks, the ChatGPT app in app settings.')
       const hint = codexHooksHint(homedir())
       if (hint) console.error(hint)
     }

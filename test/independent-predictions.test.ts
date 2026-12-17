@@ -57,7 +57,7 @@ const waitFor = async (cond: () => boolean, ms = 2000) => {
   return cond()
 }
 
-test('configuration is explicit, safe to display, and never uses Desktop credentials', async () => {
+test('configuration is explicit, safe to display, and never uses ChatGPT app credentials', async () => {
   const unset = new IndependentPredictionProvider({ env: {} })
   const missing = await unset.availability()
   expect(missing.available).toBe(false)
@@ -89,6 +89,61 @@ test('configuration is explicit, safe to display, and never uses Desktop credent
   expect(available.reason).toContain('models.example.test')
   expect(available.reason).toContain('mock-model')
   expect(available.reason).not.toContain(KEY)
+})
+
+test('plaintext endpoints are limited to loopback and localhost', () => {
+  const config = (base: string) =>
+    independentPredictionConfig({ PERCH_INDEPENDENT_BASE_URL: base, PERCH_INDEPENDENT_MODEL: 'm' })
+  // A remote plaintext endpoint would expose the context to the network.
+  expect(config('http://models.example.test/v1')).toBeNull()
+  expect(config('http://192.168.1.20:8080/v1')).toBeNull()
+  // Explicit loopback forms remain usable for a local model.
+  expect(config('http://localhost:9999/v1')?.endpoint).toBe('http://localhost:9999/v1/chat/completions')
+  expect(config('http://127.0.0.1:9999/v1')?.endpoint).toBe('http://127.0.0.1:9999/v1/chat/completions')
+  expect(config('http://[::1]:9999/v1')?.endpoint).toBe('http://[::1]:9999/v1/chat/completions')
+  // TLS is always accepted.
+  expect(config('https://models.example.test/v1')?.endpoint).toBe('https://models.example.test/v1/chat/completions')
+})
+
+test('307 and 308 redirects are refused before the second origin receives anything', async () => {
+  for (const status of [307, 308]) {
+    let secondHits = 0
+    const second = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch() {
+        secondHits++
+        return completion({ suggestion: 'redirected' })
+      },
+    })
+    const first = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch() {
+        return new Response(null, {
+          status,
+          headers: { location: `http://127.0.0.1:${second.port}/v1/chat/completions` },
+        })
+      },
+    })
+    servers.push(first, second)
+    const provider = providerFor(`http://127.0.0.1:${first.port}/v1`)
+    try {
+      const result = await provider.request({
+        sessionId: 's1', sourceTurnId: 'turn-1', deadline: Date.now() + 5_000,
+        context: [{ role: 'user', text: 'redirect-marker' }],
+      })
+      expect(['failed', 'unavailable']).toContain(result.status)
+      expect(result.text).toBeUndefined()
+      expect(secondHits).toBe(0)
+    } finally {
+      provider.close()
+      first.stop(true)
+      second.stop(true)
+      servers.splice(servers.indexOf(first), 1)
+      servers.splice(servers.indexOf(second), 1)
+    }
+  }
 })
 
 test('a valid request carries bounded visible context, no tools, and yields a suggestion', async () => {

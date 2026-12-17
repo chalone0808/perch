@@ -32,7 +32,7 @@ const typing = ({ away = true } = {}) => {
   return { w, sent }
 }
 const PASTE = (t: string) => `\x1b[200~${t}\x1b[201~`
-// An agent app's own model request (Codex Desktop's suggested next message), not a user message.
+// An agent app's own model request (the ChatGPT app's suggested next message), not a user message.
 const SUGGESTION = 'This is an app-generated request for a suggested next user message. The user did not write this message.'
 // Phone keys for echo gating; only their names matter here.
 const KEY_A = 'A'.repeat(43), KEY_B = 'B'.repeat(43), KEY_C = 'C'.repeat(43)

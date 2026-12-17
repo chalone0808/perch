@@ -27,7 +27,7 @@ The client needs [Bun](https://bun.sh) and the agent you want to use on `PATH`
 | --- | --- | --- |
 | Claude Code | `perch claude [flags]` | per-launch `~/.perch/hooks.json` |
 | Codex CLI | `perch codex [args]` | merged into `~/.codex/hooks.json` |
-| Codex Desktop | `perch codex install` | user-level `~/.codex/hooks.json` |
+| ChatGPT app | `perch codex install` | user-level `~/.codex/hooks.json` |
 | Antigravity CLI (`agy`) | `perch agy [args]` | merged into `~/.gemini/config/hooks.json` |
 | Antigravity IDE | `perch antigravity install` | user-level `~/.gemini/config/hooks.json` + Perch sidecar |
 
@@ -35,7 +35,7 @@ CLI agents run in a Perch PTY so the phone can type messages and drive terminal
 menus. Desktop agents have no PTY, but their existing conversations accept phone
 messages through the app's own interface:
 
-- **Codex Desktop** uses `codex queue --thread <id> --message <text>`. The desktop
+- **ChatGPT app** uses `codex queue --thread <id> --message <text>`. The desktop
   app polls that persistent queue and runs the prompt in the same conversation,
   with its normal `UserPromptSubmit` and `Stop` hooks. Perch finds the CLI either
   on `PATH` or inside `Codex.app`; set `PERCH_CODEX_BIN` to use another copy.
@@ -50,14 +50,14 @@ seconds), and the turn then appears on the phone as usual. Sessions the adapter
 cannot reach stay read-only and show a notice instead of a composer.
 
 Codex requires you to trust the hook commands the first time: in Codex CLI via
-its `/hooks` view, in Codex Desktop via app settings. Older builds also need
+its `/hooks` view, in the ChatGPT app via app settings. Older builds also need
 `codex_hooks = true` under `[features]` in `~/.codex/config.toml`. Remove
 user-level hooks with `perch codex uninstall` or `perch antigravity uninstall`.
 
 `perch update` refreshes hooks only for agents that already had them installed,
 and installs the Antigravity sidecar once for users who already had Antigravity
 hooks. Restart Antigravity after that so it launches the sidecar. If an update
-adds a new hook event, Codex Desktop asks you to trust the hooks again. A hook or
+adds a new hook event, the ChatGPT app asks you to trust the hooks again. A hook or
 sidecar you deliberately disabled is left disabled.
 
 Updates also stream checkpoints — downloading, installing, restarting, ready —
@@ -66,11 +66,11 @@ and never enter the transcript; relay-mode phones need relay 0.4.6 (protocol 6) 
 while direct-paired phones get them immediately.
 
 Composer predictions are off by default. When enabled on the phone, Perch can
-show one suggested next message after a genuine completed Codex Desktop turn as
+show one suggested next message after a genuine completed ChatGPT app turn as
 a muted draft in the empty composer. There are two explicit choices:
 
-- **Native** asks the Codex Desktop app-server for its own suggestion. It may
-  generate new text and use Codex usage. It needs the Desktop app-server control
+- **Native** asks the ChatGPT app's app-server for its own suggestion. It may
+  generate new text and use Codex usage. It needs the ChatGPT app's app-server control
   socket and a Codex build that implements `thread/prediction/request`; the
   probe reports Native as unavailable otherwise (for example, codex-cli
   0.171.0-alpha.13.2 answers `-32601`).
@@ -78,7 +78,7 @@ a muted draft in the empty composer. There are two explicit choices:
   an endpoint you configure. It sends only the recent visible user and final
   assistant messages for that chat (at most 12 messages / 12,000 characters),
   with tools disabled, no retries and no streaming. It may use quota or cost
-  money and may word things differently from Desktop. Codex Desktop credentials
+  money and may word things differently from the ChatGPT app. ChatGPT app credentials
   are never read or reused. Configure it on the computer that runs the watcher
   and restart it:
 
@@ -187,7 +187,7 @@ twice, because Esc at an empty prompt reopens `/rewind`.
 
 ```sh
 perch claude [args]                  # launch Claude Code with phone hooks
-perch codex [args|install|uninstall] # launch Codex CLI, or install/remove user hooks (also Codex Desktop)
+perch codex [args|install|uninstall] # launch Codex CLI, or install/remove user hooks (also the ChatGPT app)
 perch agy [args|install|uninstall]   # launch Antigravity CLI, or install/remove its hooks
 perch antigravity install|uninstall  # install/remove Antigravity IDE hooks and the Perch sidecar
 perch status                         # relay, key, direct, watcher state

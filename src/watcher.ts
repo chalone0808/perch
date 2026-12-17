@@ -56,6 +56,9 @@ export type Msg = {
 }
 // The only up messages the relay can turn into a notification; no tags are attached to the rest.
 const PUSH_TAG_TYPES = new Set(['agent_reply', 'needs_attention', 'task_note', 'compact', 'delivery_failed'])
+// Prediction messages carry decrypted transcript context. The inbox only keeps a receipt for
+// at-least-once duplicate suppression; the body itself is used from memory and then dropped.
+const PREDICTION_RECEIPT_TYPES = new Set(['prediction_request', 'prediction_cancel'])
 type Decision = { behavior: 'allow' | 'deny'; message?: string; updatedInput?: unknown; updatedPermissions?: unknown[] }
 
 // Turn the phone's choice into the hook's decision. The phone sends only choices (answers, a mode);
@@ -146,7 +149,7 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-/// An agent app's own model request — Codex Desktop's suggested next user message, for example.
+/// An agent app's own model request — the ChatGPT app's suggested next user message, for example.
 /// It arrives through UserPromptSubmit like a typed prompt but is not one: it must never become a
 /// user bubble, a session card, or (via its Stop hook) an agent reply.
 export const isAppGeneratedPrompt = (text: string) =>
@@ -448,6 +451,17 @@ type PendingStart = {
   timer: ReturnType<typeof setTimeout>
 }
 
+type PredictionRequester = { phone: string; requestId: string; expiresAt: number }
+type PredictionOp = {
+  session: string
+  sourceTurn: string
+  provider: PredictionProviderId
+  expiresAt: number
+  timer: ReturnType<typeof setTimeout> | null
+  controller: AbortController
+  requesters: Map<string, PredictionRequester>
+}
+
 export class Watcher {
   db: Database
   // sessions where a permission dialog may be open in the terminal with no phone request behind it
@@ -483,15 +497,7 @@ export class Watcher {
     reason: 'Independent composer predictions have not been checked yet.',
     generatesText: true,
   }
-  private predictionRequests = new Map<string, {
-    session: string
-    sourceTurn: string
-    provider: PredictionProviderId
-    expiresAt: number
-    timer: ReturnType<typeof setTimeout> | null
-    controller: AbortController
-    requesters: Map<string, { phone: string; requestId: string; expiresAt: number }>
-  }>()
+  private predictionRequests = new Map<string, PredictionOp>()
   perms = new Map<string, { session: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
   // Does origin/main contain a commit this checkout does not? Only then is an update useful:
   // local commits on top are not a "new version", and a source install has no git to update from.
@@ -723,6 +729,7 @@ export class Watcher {
     }
     this.directId = directId
     this.away = this.get('away') === '1'
+    this.scrubPredictionState()
   }
 
   routingId(): string {
@@ -1054,7 +1061,7 @@ export class Watcher {
       can_receive_prompts: status.available,
       ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
     }
-    // Composer predictions are only meaningful for a Codex Desktop conversation. `supported`
+    // Composer predictions are only meaningful for a ChatGPT app conversation. `supported`
     // describes this laptop's control support; each provider says whether it can run here. The
     // top-level legacy fields mirror native so an older phone still understands the message.
     if ((agent ?? '').toLowerCase() === 'codex') {
@@ -1139,7 +1146,7 @@ export class Watcher {
     if (changed) this.refreshPredictionCapabilities()
   }
 
-  /// Re-advertises Codex Desktop sessions when prediction availability changes. `can_receive`
+  /// Re-advertises ChatGPT app sessions when prediction availability changes. `can_receive`
   /// did not change, so `refreshCapabilities` would skip these rows.
   private refreshPredictionCapabilities() {
     const rows = this.db.query(
@@ -1156,8 +1163,18 @@ export class Watcher {
     }
   }
 
-  private predictionKey(session: string, sourceTurn: string, provider: PredictionProviderId): string {
-    return `${session}\0${sourceTurn}\0${provider}`
+  private predictionKey(
+    session: string,
+    sourceTurn: string,
+    provider: PredictionProviderId,
+    from: string,
+    contextDigest?: string,
+  ): string {
+    const base = `${session}\0${sourceTurn}\0${provider}`
+    // Independent generation sends the calling phone's own transcript. Keep the authenticated
+    // pairing and a digest of the normalized context in the key so two phones, or two different
+    // transcripts, can never share a model call or receive each other's result.
+    return provider === 'independent' ? `${base}\0${from}\0${contextDigest ?? ''}` : base
   }
 
   private emitPredictionReply(
@@ -1189,35 +1206,54 @@ export class Watcher {
   }
 
   /// Resolves one coalesced prediction and sends each requester its own request id. The phone
-  /// binds replies to the pairing that asked; a different phone cannot open this body.
-  private finishPrediction(key: string, status: string, extra: { text?: string | null; reason?: string } = {}) {
-    const req = this.predictionRequests.get(key)
-    if (!req) return
+  /// binds replies to the pairing that asked; a different phone cannot open this body. The
+  /// operation is passed in (not just its key): a late result from a replaced request must not
+  /// settle the operation now holding that key.
+  private finishPrediction(
+    key: string,
+    req: PredictionOp,
+    status: string,
+    extra: { text?: string | null; reason?: string } = {},
+  ) {
+    if (this.predictionRequests.get(key) !== req) return
     this.predictionRequests.delete(key)
     if (req.timer) clearTimeout(req.timer)
     try { req.controller.abort() } catch {}
     let finalStatus = status
     let finalExtra = extra
     if (status === 'completed') {
-      // Recheck freshness after generation: a new prompt or a newer Stop may have superseded
-      // this source turn while the model was working. The phone revalidates too, but never send
-      // a completed suggestion for a turn the laptop already knows is stale.
-      const fresh = this.db.query('select ended, last_turn_id from sessions where id = ?')
-        .get(req.session) as { ended: number; last_turn_id: string | null } | null
-      if (!fresh || fresh.ended || fresh.last_turn_id !== req.sourceTurn) {
-        finalStatus = 'cancelled'
-        finalExtra = { reason: 'That turn is no longer current.' }
+      // Recheck the deadline after generation: the model may have finished after the phone
+      // stopped waiting. Never transmit or deliver a suggestion past the operation deadline.
+      if (Date.now() >= req.expiresAt) {
+        finalStatus = 'expired'
+        finalExtra = { reason: 'The prediction deadline passed.' }
+      } else {
+        // Recheck freshness after generation: a new prompt or a newer Stop may have superseded
+        // this source turn while the model was working. The phone revalidates too, but never send
+        // a completed suggestion for a turn the laptop already knows is stale.
+        const fresh = this.db.query('select ended, last_turn_id from sessions where id = ?')
+          .get(req.session) as { ended: number; last_turn_id: string | null } | null
+        if (!fresh || fresh.ended || fresh.last_turn_id !== req.sourceTurn) {
+          finalStatus = 'cancelled'
+          finalExtra = { reason: 'That turn is no longer current.' }
+        }
       }
     }
     for (const [, requester] of req.requesters) {
+      // Coalescing uses the earliest requester deadline, so a completed result normally arrives
+      // in time for everyone. Recheck each requester anyway: no phone should receive an answer
+      // after the expiry it asked for.
+      const expired = Date.now() >= requester.expiresAt
       this.emitPredictionReply(req.session, requester.phone, requester.requestId,
-        req.sourceTurn, req.provider, req.expiresAt, finalStatus, finalExtra)
+        req.sourceTurn, req.provider, requester.expiresAt,
+        expired ? 'expired' : finalStatus,
+        expired ? { reason: 'The prediction deadline passed.' } : finalExtra)
     }
   }
 
   private cancelPredictionsForSession(session: string, reason: string) {
     for (const [key, req] of [...this.predictionRequests]) {
-      if (req.session === session) this.finishPrediction(key, 'cancelled', { reason })
+      if (req.session === session) this.finishPrediction(key, req, 'cancelled', { reason })
     }
   }
 
@@ -1235,16 +1271,18 @@ export class Watcher {
       requestedProvider === 'native' || requestedProvider === 'independent' ? requestedProvider : null
     const now = Date.now()
     const requestedExpiry = Number(body.expires_at)
-    const expiresAt = Math.min(
-      Number.isFinite(requestedExpiry) && requestedExpiry > now ? requestedExpiry : now + 8_000,
-      now + 15_000,
-    )
+    // Reject a missing, non-finite or already-elapsed deadline BEFORE clamping. A stale queued
+    // request must never become a fresh one (with a new model call) just because it arrived late.
+    const validExpiry = Number.isFinite(requestedExpiry) && requestedExpiry > now
+    const expiresAt = validExpiry
+      ? Math.min(requestedExpiry, now + 15_000)
+      : Number.isFinite(requestedExpiry) ? requestedExpiry : now
     const reply = (status: string, extra: { text?: string | null; reason?: string } = {}) =>
       this.emitPredictionReply(session, from, requestId, sourceTurn, provider ?? 'native', expiresAt, status, extra)
     if (!provider) return reply('unavailable', { reason: 'This prediction provider is not supported.' })
     if (body.opt_in !== true) return reply('unavailable', { reason: 'Composer predictions are off.' })
     if (!session) return reply('unavailable', { reason: 'No conversation was specified.' })
-    if (now >= expiresAt) return reply('expired')
+    if (!validExpiry) return reply('expired', { reason: 'The prediction request has expired.' })
     const row = this.db.query(
       'select agent, agent_desktop, ended, announced, can_receive, last_turn_id from sessions where id = ?',
     ).get(session) as {
@@ -1252,7 +1290,7 @@ export class Watcher {
       can_receive: number | null; last_turn_id: string | null
     } | null
     if (!row || (row.agent ?? '').toLowerCase() !== 'codex' || row.agent_desktop !== 1 || row.announced !== 1) {
-      return reply('unavailable', { reason: 'Composer predictions are available only for an open Codex Desktop conversation.' })
+      return reply('unavailable', { reason: 'Composer predictions are available only for an open ChatGPT app conversation.' })
     }
     if (row.ended) return reply('unavailable', { reason: 'This conversation has ended.' })
     if (row.can_receive !== 1) {
@@ -1284,24 +1322,33 @@ export class Watcher {
       context = normalized
     }
 
-    const key = this.predictionKey(session, sourceTurn, provider)
+    const contextDigest = context ? sha256Hex(JSON.stringify(context)) : undefined
+    const key = this.predictionKey(session, sourceTurn, provider, from, contextDigest)
     let req = this.predictionRequests.get(key)
     if (!req) {
-      req = {
+      // Re-check immediately before the provider is touched. Setup above is synchronous today,
+      // but no model call may start once this requester's deadline has passed.
+      if (Date.now() >= expiresAt) return reply('expired', { reason: 'The prediction request has expired.' })
+      const op: PredictionOp = {
         session, sourceTurn, provider, expiresAt, timer: null,
         controller: new AbortController(), requesters: new Map(),
       }
-      this.predictionRequests.set(key, req)
-      req.timer = setTimeout(() => this.finishPrediction(key, 'expired'), Math.max(0, expiresAt - now))
+      req = op
+      this.predictionRequests.set(key, op)
+      op.timer = setTimeout(() => this.finishPrediction(key, op, 'expired'), Math.max(0, op.expiresAt - Date.now()))
       void providerObj.request({
         sessionId: session,
         sourceTurnId: sourceTurn,
-        deadline: expiresAt,
-        signal: req.controller.signal,
+        deadline: op.expiresAt,
+        signal: op.controller.signal,
+        ...(provider === 'independent' ? { callerId: from } : {}),
         ...(context ? { context } : {}),
       }).then((result) => {
-        if (result.status === 'completed') this.finishPrediction(key, 'completed', { text: result.text ?? null })
-        else if (result.status === 'failed') this.finishPrediction(key, 'failed', { reason: result.reason })
+        // A late completion from a cancelled, expired or replaced operation must not settle the
+        // operation that now holds this key.
+        if (this.predictionRequests.get(key) !== op) return
+        if (result.status === 'completed') this.finishPrediction(key, op, 'completed', { text: result.text ?? null })
+        else if (result.status === 'failed') this.finishPrediction(key, op, 'failed', { reason: result.reason })
         else if (result.status === 'unavailable') {
           if (provider === 'independent') {
             // A rejected key or a misconfigured endpoint is a setup problem; surface it in the
@@ -1312,16 +1359,19 @@ export class Watcher {
               generatesText: true,
             })
           }
-          this.finishPrediction(key, 'unavailable', { reason: result.reason })
-        } else if (result.status === 'cancelled') this.finishPrediction(key, 'cancelled', { reason: result.reason })
-        else this.finishPrediction(key, 'expired', { reason: result.reason })
+          this.finishPrediction(key, op, 'unavailable', { reason: result.reason })
+        } else if (result.status === 'cancelled') this.finishPrediction(key, op, 'cancelled', { reason: result.reason })
+        else this.finishPrediction(key, op, 'expired', { reason: result.reason })
       }).catch((e) => {
-        this.finishPrediction(key, 'failed', { reason: e instanceof Error ? e.message : String(e) })
+        if (this.predictionRequests.get(key) !== op) return
+        this.finishPrediction(key, op, 'failed', { reason: e instanceof Error ? e.message : String(e) })
       })
-    } else if (expiresAt > req.expiresAt) {
+    } else if (expiresAt < req.expiresAt) {
+      // Coalescing only ever tightens the shared deadline. A later requester must not extend the
+      // generation window promised to an earlier one.
       req.expiresAt = expiresAt
       if (req.timer) clearTimeout(req.timer)
-      req.timer = setTimeout(() => this.finishPrediction(key, 'expired'), Math.max(0, expiresAt - Date.now()))
+      req.timer = setTimeout(() => this.finishPrediction(key, req, 'expired'), Math.max(0, expiresAt - Date.now()))
     }
     req.requesters.set(`${from}\0${requestId}`, { phone: from, requestId, expiresAt })
   }
@@ -1341,7 +1391,7 @@ export class Watcher {
       const requesterKey = `${from}\0${requestId}`
       if (!req.requesters.has(requesterKey)) continue
       req.requesters.delete(requesterKey)
-      if (!req.requesters.size) this.finishPrediction(key, 'cancelled', { reason: 'Prediction cancelled.' })
+      if (!req.requesters.size) this.finishPrediction(key, req, 'cancelled', { reason: 'Prediction cancelled.' })
       return
     }
   }
@@ -2134,9 +2184,38 @@ export class Watcher {
 
   // ---- called for every message from the phone (via server sync, or `perch send`) ----
 
+  /// The minimum inbox row for a prediction message: the columns plus the identifiers a retry
+  /// would repeat. Context, prompts and other decrypted content are deliberately not retained.
+  private predictionReceipt(type: string, body: Record<string, unknown>): Record<string, unknown> {
+    const receipt: Record<string, unknown> = { receipt: type }
+    for (const key of ['request_id', 'source_turn_id', 'provider', 'expires_at']) {
+      const value = body[key]
+      if (typeof value === 'string' || typeof value === 'number') receipt[key] = value
+    }
+    return receipt
+  }
+
+  /// Removes prediction context persisted by older clients and drops replies that a previous
+  /// process could no longer match to an in-flight request. Ordinary inbox rows are untouched.
+  private scrubPredictionState() {
+    const rows = this.db.query(
+      `select id, type, body from inbox where type in ('prediction_request', 'prediction_cancel')`,
+    ).all() as { id: string; type: string; body: string | null }[]
+    for (const row of rows) {
+      let body: Record<string, unknown> = {}
+      try { body = row.body ? JSON.parse(row.body) as Record<string, unknown> : {} } catch {}
+      const receipt = JSON.stringify(this.predictionReceipt(row.type, body ?? {}))
+      if (receipt !== row.body) this.db.run('update inbox set body = ? where id = ?', [receipt, row.id])
+    }
+    this.db.run(`delete from outbox where json_extract(json, '$.type') = 'composer_prediction'`)
+  }
+
   receive(m: Msg, from?: string) {
+    const body = PREDICTION_RECEIPT_TYPES.has(m.type)
+      ? this.predictionReceipt(m.type, (m.body ?? {}) as Record<string, unknown>)
+      : m.body
     const fresh = this.db.run('insert or ignore into inbox values (?, ?, ?, ?, ?)', [
-      m.id, m.session_id ?? null, m.type, JSON.stringify(m.body), 'done',
+      m.id, m.session_id ?? null, m.type, JSON.stringify(body), 'done',
     ]).changes
     if (!fresh) return // at-least-once delivery: drop repeats
     if (m.type === 'start_session') return void this.startSession(m)
@@ -3772,7 +3851,7 @@ if (launchedAsWatcher) {
   if (continueUpdateProgress) w.emitUpdateProgress('starting', 85)
   // Refresh hooks for agents installed before this client version, and add the Antigravity
   // sidecar once for users who already had its hooks. The hook path stays at the root shim so a
-  // Codex Desktop trust approval written for an earlier release keeps working.
+  // ChatGPT app trust approval written for an earlier release keeps working.
   try {
     const n = Number(process.env.PERCH_PERMISSION_TIMEOUT)
     const permissionTimeout = Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 2_147_483) : 7 * 24 * 3600

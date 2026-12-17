@@ -76,7 +76,7 @@ const ask = (w: Watcher, session: string, requestId: string, sourceTurn: string,
     ...extra,
   }, session), from)
 
-test('a genuine completed Codex Desktop turn yields one phone-bound suggestion', async () => {
+test('a genuine completed ChatGPT app turn yields one phone-bound suggestion', async () => {
   const { w, provider } = watcher()
   const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
   try {
@@ -209,6 +209,79 @@ test('cancellation aborts generation and a later result is not delivered', async
   }
 })
 
+test('missing, nonfinite and already-elapsed deadlines never start generation', async () => {
+  const { w, provider } = watcher()
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
+  try {
+    desktopSession(w, 's1', cwd, 'turn-1')
+    await w.probePrediction()
+    // A valid request for the current turn whose deadline already passed must not be refreshed
+    // into a new 8-second window.
+    ask(w, 's1', 'elapsed', 'turn-1', KEY_A, { expires_at: Date.now() - 60_000 })
+    ask(w, 's1', 'missing', 'turn-1', KEY_A, { expires_at: undefined })
+    ask(w, 's1', 'nonfinite', 'turn-1', KEY_A, { expires_at: 'soon' })
+    await settle()
+    expect(provider.calls).toHaveLength(0)
+    for (const id of ['elapsed', 'missing', 'nonfinite']) {
+      const [reply] = replies(w, id)
+      expect(reply.body.status).toBe('expired')
+      expect(reply.body.text).toBeUndefined()
+      expect(reply.to).toEqual([KEY_A])
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('coalescing never extends an earlier requester deadline', async () => {
+  const { w, provider } = watcher()
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
+  try {
+    desktopSession(w, 's1', cwd, 'turn-1')
+    await w.probePrediction()
+    const deadline = Date.now() + 40
+    ask(w, 's1', 'early', 'turn-1', KEY_A, { expires_at: deadline })
+    // The second request asks for a much later deadline; it joins the same operation but must not
+    // push the shared expiry (or the provider call) past the first requester's window.
+    ask(w, 's1', 'late', 'turn-1', KEY_A, { expires_at: Date.now() + 10_000 })
+    expect(provider.calls).toHaveLength(1)
+    expect(provider.calls[0].deadline).toBeLessThanOrEqual(deadline)
+    await Bun.sleep(80)
+    expect(provider.signals[0].aborted).toBe(true)
+    expect(replies(w, 'early')[0].body.status).toBe('expired')
+    expect(replies(w, 'late')[0].body.status).toBe('expired')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a late completion cannot settle a replacement request', async () => {
+  const { w, provider } = watcher()
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
+  try {
+    desktopSession(w, 's1', cwd, 'turn-1')
+    await w.probePrediction()
+    ask(w, 's1', 'req-old', 'turn-1')
+    w.receive(msg('prediction_cancel', {
+      request_id: 'req-old', source_turn_id: 'turn-1', provider: 'native',
+    }, 's1'), KEY_A)
+    await settle()
+    // A new request for the same turn reuses the coalescing key. The first operation's late
+    // completion must not resolve the replacement.
+    ask(w, 's1', 'req-new', 'turn-1')
+    expect(provider.calls).toHaveLength(2)
+    provider.resolvers[0]({ status: 'completed', text: 'old late result' })
+    await settle()
+    expect(replies(w, 'req-new')).toHaveLength(0)
+    provider.resolvers[1]({ status: 'completed', text: 'new result' })
+    await settle()
+    expect(replies(w, 'req-new')).toHaveLength(1)
+    expect(replies(w, 'req-new')[0].body).toMatchObject({ status: 'completed', text: 'new result' })
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
 test('the request expiry stops generation and answers expired', async () => {
   const { w, provider } = watcher()
   const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
@@ -281,6 +354,86 @@ test('a stop without a turn id makes predictions unavailable, not inferred', asy
     expect(replies(w, 'req-1')[0].body.status).toBe('unavailable')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('prediction context is never persisted, and old inbox bodies are scrubbed on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-pred-db-'))
+  const dbPath = join(dir, 'perch.db')
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
+  const marker = 'PREDICTION-CONTEXT-MARKER'
+  const context = (suffix: string) => [
+    { role: 'user', text: `Please continue ${marker}-${suffix}.` },
+    { role: 'assistant', text: `Finished ${marker}-${suffix}.` },
+  ]
+  const request = (inboxId: string, requestId: string, suffix: string): Msg => msg('prediction_request', {
+    request_id: requestId, source_turn_id: 'turn-1', provider: 'independent', opt_in: true,
+    expires_at: Date.now() + 8_000, context: context(suffix),
+  }, 's1', inboxId)
+  let w: Watcher | null = new Watcher(dbPath, { home: HOME })
+  try {
+    w.machine = 'test-machine'
+    w.set('phones', JSON.stringify([{ name: 'phone-a', pubkey: KEY_A }]))
+    const independent = new FakeProvider('independent')
+    w.predictionProvider = new FakeProvider('native') as any
+    w.independentPredictionProvider = independent as any
+    desktopSession(w, 's1', cwd, 'turn-1')
+    await w.probeIndependentPrediction()
+
+    const completed = request('inbox-complete', 'req-complete', 'complete')
+    const cancelled = request('inbox-cancel', 'req-cancel', 'cancel')
+    w.receive(completed, KEY_A)
+    w.receive(cancelled, KEY_A)
+    expect(independent.calls).toHaveLength(2)
+    independent.resolvers[0]({ status: 'completed', text: 'One suggestion.' })
+    w.receive(msg('prediction_cancel', {
+      request_id: 'req-cancel', source_turn_id: 'turn-1', provider: 'independent',
+    }, 's1'), KEY_A)
+    await settle()
+    expect(out(w).some((m) => m.type === 'composer_prediction' && m.body?.text === 'One suggestion.')).toBe(true)
+
+    // Even before a restart, no persisted request row contains the transcript.
+    const persisted = () => JSON.stringify(
+      w!.db.query(`select body from inbox where type = 'prediction_request'`).all(),
+    )
+    expect(persisted()).not.toContain(marker)
+    expect(persisted()).not.toContain('context')
+
+    // Simulate an inbox written by an older client plus a reply interrupted by a crash.
+    w.db.run('insert into inbox values (?, ?, ?, ?, ?)', [
+      'legacy', 's1', 'prediction_request',
+      JSON.stringify({ request_id: 'legacy', source_turn_id: 'turn-1', provider: 'independent', context: context('legacy') }),
+      'done',
+    ])
+    w.db.run('insert into outbox (id, json, relay_acked, created) values (?, ?, 0, ?)', [
+      'stale-reply',
+      JSON.stringify({ id: 'stale-reply', type: 'composer_prediction', session_id: 's1', body: { text: 'stale' }, ts: '' }),
+      Date.now(),
+    ])
+    w.db.close()
+
+    w = new Watcher(dbPath, { home: HOME })
+    const afterRestart = JSON.stringify(
+      w.db.query(`select body from inbox where type = 'prediction_request'`).all(),
+    )
+    expect(afterRestart).not.toContain(marker)
+    expect(afterRestart).toContain('receipt')
+    expect(w.db.query(`select count(*) n from outbox where json_extract(json, '$.type') = 'composer_prediction'`).get())
+      .toEqual({ n: 0 })
+
+    // The receipt still suppresses an at-least-once retry of the same message id after restart.
+    w.machine = 'test-machine'
+    w.set('phones', JSON.stringify([{ name: 'phone-a', pubkey: KEY_A }]))
+    const replayProvider = new FakeProvider('independent')
+    w.predictionProvider = new FakeProvider('native') as any
+    w.independentPredictionProvider = replayProvider as any
+    w.receive(completed, KEY_A)
+    await settle()
+    expect(replayProvider.calls).toHaveLength(0)
+  } finally {
+    try { w?.db.close() } catch {}
+    rmSync(cwd, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -392,6 +545,46 @@ test('repeated independent requests for one turn coalesce into one model call', 
   }
 })
 
+test('two phones with different contexts never share a model call or a result', async () => {
+  const { w, independent } = watcher()
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
+  try {
+    w.set('phones', JSON.stringify([
+      { name: 'phone-a', pubkey: KEY_A }, { name: 'phone-b', pubkey: KEY_B },
+    ]))
+    desktopSession(w, 's1', cwd, 'turn-1')
+    await w.probeIndependentPrediction()
+    const contextA = [{ role: 'user', text: 'Context from phone A.' }]
+    const contextB = [{ role: 'user', text: 'Context from phone B.' }]
+
+    ask(w, 's1', 'req-a', 'turn-1', KEY_A, { provider: 'independent', context: contextA })
+    ask(w, 's1', 'req-b', 'turn-1', KEY_B, { provider: 'independent', context: contextB })
+    // A genuine retry of A's exact operation joins its call instead of asking the model again.
+    ask(w, 's1', 'req-a2', 'turn-1', KEY_A, { provider: 'independent', context: contextA })
+
+    expect(independent.calls).toHaveLength(2)
+    expect(independent.calls.map((c) => c.callerId)).toEqual([KEY_A, KEY_B])
+    expect(independent.calls.map((c) => c.context?.[0]?.text))
+      .toEqual(['Context from phone A.', 'Context from phone B.'])
+
+    // Only A's carrier is settled; B is still waiting and must not receive A's marker.
+    independent.resolvers[0]({ status: 'completed', text: 'Suggestion for A.' })
+    await settle()
+    expect(replies(w, 'req-a')[0].body).toMatchObject({ status: 'completed', text: 'Suggestion for A.' })
+    expect(replies(w, 'req-a2')[0].body).toMatchObject({ status: 'completed', text: 'Suggestion for A.' })
+    expect(replies(w, 'req-a2')[0].to).toEqual([KEY_A])
+    expect(replies(w, 'req-b')).toHaveLength(0)
+
+    independent.resolvers[1]({ status: 'completed', text: 'Suggestion for B.' })
+    await settle()
+    expect(replies(w, 'req-b')[0].body).toMatchObject({ status: 'completed', text: 'Suggestion for B.' })
+    expect(replies(w, 'req-b')[0].to).toEqual([KEY_B])
+    expect(replies(w, 'req-a').every((m) => m.body.text === 'Suggestion for A.')).toBe(true)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
 test('a rejected independent endpoint is advertised as unavailable after the reply', async () => {
   const { w, independent } = watcher()
   const cwd = mkdtempSync(join(tmpdir(), 'perch-pred-cwd-'))
@@ -433,7 +626,7 @@ test('native and independent requests for one turn are separate provider calls',
   }
 })
 
-test('the installed runtime is advertised honestly without a Desktop control socket', async () => {
+test('the installed runtime is advertised honestly without a ChatGPT app control socket', async () => {
   const home = mkdtempSync(join(tmpdir(), 'perch-pred-real-'))
   const w = new Watcher(':memory:', { home })
   try {

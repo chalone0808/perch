@@ -1,9 +1,10 @@
 // Independent composer predictions. This is deliberately non-agentic: Perch sends a bounded set
 // of recent visible user/final-assistant messages to an explicitly configured OpenAI-compatible
 // chat-completions endpoint with no tools, no tool choice, no retries and no stream. It never
-// reads Codex Desktop credentials, never forks/resumes a Codex thread, and never executes anything
+// reads ChatGPT app credentials, never forks/resumes a Codex thread, and never executes anything
 // the endpoint returns. The fork path in the app-server was rejected for production because a
 // read-only fork still exposes tool definitions and cannot guarantee no tool execution.
+import { createHash } from 'node:crypto'
 import type {
   PredictionAvailability,
   PredictionMessage,
@@ -61,10 +62,22 @@ export interface IndependentPredictionConfig {
   host: string
 }
 
+/// Plaintext HTTP may only reach this machine. Everything off-machine must use TLS, so a
+/// configured endpoint cannot silently downgrade the bounded conversation context.
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return host === 'localhost' || host === '::1' || host === '[::1]' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+}
+
 function endpointFor(raw: string): string | null {
   let url: URL
   try { url = new URL(raw) } catch { return null }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.protocol === 'http:') {
+    if (!isLoopbackHostname(url.hostname)) return null
+  } else if (url.protocol !== 'https:') {
+    return null
+  }
   if (url.username || url.password) return null // credentials belong in the env var, not the URL
   const path = url.pathname.replace(/\/+$/, '')
   if (path.endsWith('/chat/completions')) {
@@ -77,7 +90,7 @@ function endpointFor(raw: string): string | null {
   return url.toString()
 }
 
-/// Reads only Perch's own configuration. Desktop/Codex credentials are never consulted.
+/// Reads only Perch's own configuration. ChatGPT app or Codex CLI credentials are never consulted.
 export function independentPredictionConfig(
   env: Record<string, string | undefined>,
 ): IndependentPredictionConfig | null {
@@ -181,7 +194,11 @@ export class IndependentPredictionProvider implements PredictionProvider {
       const base = this.env.PERCH_INDEPENDENT_BASE_URL?.trim()
       const model = this.env.PERCH_INDEPENDENT_MODEL?.trim()
       if (base && !endpointFor(base)) {
-        return { available: false, reason: 'PERCH_INDEPENDENT_BASE_URL is not a valid HTTP(S) URL.', generatesText: true }
+        return {
+          available: false,
+          reason: 'PERCH_INDEPENDENT_BASE_URL must be an HTTPS URL; plaintext HTTP is allowed only for loopback/localhost.',
+          generatesText: true,
+        }
       }
       return {
         available: false,
@@ -199,7 +216,14 @@ export class IndependentPredictionProvider implements PredictionProvider {
 
   request(opts: PredictionRequestOptions): Promise<PredictionResult> {
     if (this.closed) return Promise.resolve({ status: 'unavailable', reason: 'Independent predictions are stopped.' })
-    const key = `${opts.sessionId}\0${opts.sourceTurnId}`
+    // Only retries of the same authorized operation share one call: the calling pairing and a
+    // digest of the normalized transcript are both part of the key, so two phones (or two
+    // different histories) can never receive a result derived from the other's context.
+    const normalized = normalizePredictionContext(opts.context)
+    const digest = normalized
+      ? createHash('sha256').update(JSON.stringify(normalized)).digest('hex')
+      : 'invalid'
+    const key = `${opts.callerId ?? ''}\0${opts.sessionId}\0${opts.sourceTurnId}\0${digest}`
     const existing = this.inflight.get(key)
     if (existing) return existing
     const p = this.run(opts).finally(() => {
@@ -268,6 +292,8 @@ export class IndependentPredictionProvider implements PredictionProvider {
             headers,
             body: JSON.stringify(body),
             signal: controller.signal,
+            // A redirect would carry the context to an origin the user never configured.
+            redirect: 'error',
           })
         } catch {
           if (opts.signal?.aborted) return { status: 'cancelled' }

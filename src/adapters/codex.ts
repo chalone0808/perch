@@ -179,7 +179,7 @@ export const codexAdapter: AgentAdapter = {
         : ''
     if (!session_id) return null
     const keys = env.PERCH_KEYS ?? null
-    // When Codex Desktop fires user-level hooks (~/.codex/hooks.json), PERCH_KEYS is absent.
+    // When the ChatGPT app fires user-level hooks (~/.codex/hooks.json), PERCH_KEYS is absent.
     const agent_desktop = env.PERCH_AGENT_DESKTOP === '1' || (env.PERCH_AGENT_DESKTOP !== '0' && !keys)
     // Codex's temporary prediction fork has no persisted transcript. It is internal model work,
     // never a user conversation; keep every lifecycle/tool/prompt/stop event out of Perch. Its
@@ -240,12 +240,12 @@ export const codexAdapter: AgentAdapter = {
     }
   },
 
-  // Codex Desktop shares its persistent message queue with the CLI. `codex queue` writes a user
+  // The ChatGPT app shares its persistent message queue with the CLI. `codex queue` writes a user
   // turn into the existing thread; the desktop app polls the queue and fires the normal
   // UserPromptSubmit/Stop hooks when it consumes it.
   desktopPromptAvailable: () => resolveCodexQueueBin() != null,
   desktopPromptUnavailableReason: () =>
-    'Install a Codex CLI that supports `codex queue` (Codex Desktop bundles one) to accept prompts from Perch.',
+    'Install a Codex CLI that supports `codex queue` (the ChatGPT app bundles one) to accept prompts from Perch.',
   sendDesktopPrompt: ({ sessionId, text }) => queueCodexPrompt(sessionId, text),
 
   formatPermissionOutput(decision: PermissionDecision | null): Record<string, unknown> | null {

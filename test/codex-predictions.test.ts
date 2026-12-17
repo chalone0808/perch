@@ -74,6 +74,38 @@ const makeProvider = (transport: FakeTransport, extra: { availabilityTtlMs?: num
 
 const tick = () => Bun.sleep(5)
 
+/// A disposable app-server: a Bun WebSocket server listening on a Unix socket, the same transport
+/// the real Codex app-server exposes. `handler` answers JSON-RPC requests.
+const unixServer = (
+  handler: (msg: any, send: (body: any) => void) => void,
+  open?: (ws: any) => void,
+) => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-pred-ws-'))
+  const socketPath = join(dir, 'app-server.sock')
+  const requests: any[] = []
+  const server = Bun.serve({
+    unix: socketPath,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return
+      return new Response('upgrade required', { status: 400 })
+    },
+    websocket: {
+      open(ws) { open?.(ws) },
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw))
+        requests.push(msg)
+        handler(msg, (body) => ws.send(JSON.stringify(body)))
+      },
+    },
+  })
+  return { server, socketPath, dir, requests }
+}
+
+const closeUnixServer = (mock: { server: { stop: (force?: boolean) => void }; dir: string }) => {
+  try { mock.server.stop(true) } catch {}
+  rmSync(mock.dir, { recursive: true, force: true })
+}
+
 test('availability is unavailable when the runtime answers -32601, and is cached', async () => {
   const transport = new FakeTransport()
   transport.unsupported = true
@@ -271,6 +303,135 @@ test('a transport disconnect fails an in-flight request as unavailable', async (
   } finally {
     provider.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the Unix WebSocket transport initializes once and caches -32601 per backend version', async () => {
+  let initializes = 0
+  const mock = unixServer((msg, send) => {
+    if (msg.method === 'initialize') {
+      initializes++
+      // A second handshake on the same connection is an error, exactly like the real server.
+      send(initializes === 1
+        ? { jsonrpc: '2.0', id: msg.id, result: {} }
+        : { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Already initialized' } })
+    } else if (msg.method === 'thread/prediction/request') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'not implemented' } })
+    }
+  })
+  const provider = new CodexNativePredictionProvider({
+    bin: BIN, socketPath: mock.socketPath, homeDir: mock.dir, env: {},
+    availabilityTtlMs: 10, probeTimeoutMs: 500,
+  })
+  try {
+    const first = await provider.availability()
+    expect(first.available).toBe(false)
+    expect(first.reason).toContain('does not implement')
+    expect(initializes).toBe(1)
+    const probes = mock.requests.filter((r) => r.method === 'thread/prediction/request').length
+    expect(probes).toBe(1)
+
+    // Even after the cache TTL, -32601 is remembered for this backend version: no new handshake
+    // and no repeated probe, so an unsupported build cannot hang or re-run work.
+    await Bun.sleep(15)
+    const second = await provider.availability()
+    expect(second.available).toBe(false)
+    expect(second.reason).toContain('does not implement')
+    expect(initializes).toBe(1)
+    expect(mock.requests.filter((r) => r.method === 'thread/prediction/request').length).toBe(probes)
+  } finally {
+    provider.close()
+    closeUnixServer(mock)
+  }
+})
+
+test('concurrent capability checks share a single initialization', async () => {
+  let initializes = 0
+  const mock = unixServer((msg, send) => {
+    if (msg.method === 'initialize') {
+      initializes++
+      send(initializes === 1
+        ? { jsonrpc: '2.0', id: msg.id, result: {} }
+        : { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Already initialized' } })
+    } else if (msg.method === 'thread/prediction/request') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown thread' } })
+    }
+  })
+  const provider = new CodexNativePredictionProvider({
+    bin: BIN, socketPath: mock.socketPath, homeDir: mock.dir, env: {}, probeTimeoutMs: 500,
+  })
+  try {
+    const [a, b] = await Promise.all([provider.availability(), provider.availability()])
+    expect(a.available).toBe(true)
+    expect(b.available).toBe(true)
+    expect(initializes).toBe(1)
+  } finally {
+    provider.close()
+    closeUnixServer(mock)
+  }
+})
+
+test('a capability refresh probes again without repeating initialization', async () => {
+  let initializes = 0
+  const mock = unixServer((msg, send) => {
+    if (msg.method === 'initialize') {
+      initializes++
+      send(initializes === 1
+        ? { jsonrpc: '2.0', id: msg.id, result: {} }
+        : { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Already initialized' } })
+    } else if (msg.method === 'thread/prediction/request') {
+      // A supported server rejects the bogus probe thread rather than -32601.
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown thread' } })
+    }
+  })
+  const provider = new CodexNativePredictionProvider({
+    bin: BIN, socketPath: mock.socketPath, homeDir: mock.dir, env: {},
+    availabilityTtlMs: 5, probeTimeoutMs: 500,
+  })
+  try {
+    expect((await provider.availability()).available).toBe(true)
+    await Bun.sleep(15)
+    const refreshed = await provider.availability()
+    expect(refreshed.available).toBe(true)
+    expect(initializes).toBe(1)
+    expect(mock.requests.filter((r) => r.method === 'thread/prediction/request')).toHaveLength(2)
+  } finally {
+    provider.close()
+    closeUnixServer(mock)
+  }
+})
+
+test('a handshake timeout is unavailable instead of hanging', async () => {
+  const mock = unixServer(() => {}) // accepts the upgrade, never answers
+  const provider = new CodexNativePredictionProvider({
+    bin: BIN, socketPath: mock.socketPath, homeDir: mock.dir, env: {},
+    probeTimeoutMs: 100,
+  })
+  try {
+    const started = Date.now()
+    const availability = await provider.availability()
+    expect(availability.available).toBe(false)
+    expect(availability.reason).toBeTruthy()
+    expect(Date.now() - started).toBeLessThan(2_000)
+  } finally {
+    provider.close()
+    closeUnixServer(mock)
+  }
+})
+
+test('a socket closed during the handshake is unavailable', async () => {
+  const mock = unixServer(() => {}, (ws) => ws.close())
+  const provider = new CodexNativePredictionProvider({
+    bin: BIN, socketPath: mock.socketPath, homeDir: mock.dir, env: {},
+    probeTimeoutMs: 500,
+  })
+  try {
+    const availability = await provider.availability()
+    expect(availability.available).toBe(false)
+    expect(availability.reason).toBeTruthy()
+  } finally {
+    provider.close()
+    closeUnixServer(mock)
   }
 })
 
