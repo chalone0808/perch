@@ -65,6 +65,39 @@ so the phone's update card can show a progress bar. Checkpoints are transient
 and never enter the transcript; relay-mode phones need relay 0.4.6 (protocol 6) or later,
 while direct-paired phones get them immediately.
 
+Composer predictions are off by default. When enabled on the phone, Perch can
+show one suggested next message after a genuine completed Codex Desktop turn as
+a muted draft in the empty composer. There are two explicit choices:
+
+- **Native** asks the Codex Desktop app-server for its own suggestion. It may
+  generate new text and use Codex usage. It needs the Desktop app-server control
+  socket and a Codex build that implements `thread/prediction/request`; the
+  probe reports Native as unavailable otherwise (for example, codex-cli
+  0.171.0-alpha.13.2 answers `-32601`).
+- **Independent** makes one additional non-agentic chat-completions request to
+  an endpoint you configure. It sends only the recent visible user and final
+  assistant messages for that chat (at most 12 messages / 12,000 characters),
+  with tools disabled, no retries and no streaming. It may use quota or cost
+  money and may word things differently from Desktop. Codex Desktop credentials
+  are never read or reused. Configure it on the computer that runs the watcher
+  and restart it:
+
+  ```sh
+  export PERCH_INDEPENDENT_BASE_URL="https://your-endpoint.example/v1"   # OpenAI-compatible
+  export PERCH_INDEPENDENT_MODEL="your-model"
+  export PERCH_INDEPENDENT_API_KEY="..."   # omit for a local endpoint that needs none
+  perch restart
+  ```
+
+  Setting these variables is the explicit authorization to send that bounded
+  context to that endpoint. Independent is never enabled automatically when
+  Native fails; the phone selection stays exactly what you chose.
+
+Suggestions are transient encrypted controls, never transcript rows or pushes,
+and are never sent until you edit and tap Send. Relay mode needs relay 0.4.7
+(protocol 7) and client 0.5.17 (protocol 9); direct pairing needs the new client
+only.
+
 The relay and the phone side are agent-agnostic; adding another agent means
 adding a client adapter, not changing the relay.
 
