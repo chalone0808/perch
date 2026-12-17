@@ -134,6 +134,13 @@ export class Keys {
     const o = this.open(dir, m, senders)
     return o ? { ...m, body: o.body, ...o.meta } : null
   }
+
+  /// Like `openMessage`, plus the authenticated envelope sender. Prediction controls bind their
+  /// reply to this exact paired phone, so the watcher needs the sender, not just the body.
+  openMessageFrom<M extends Meta & { body: any }>(dir: Dir, m: M, senders: string[]): (M & { body: unknown; from: string }) | null {
+    const o = this.open(dir, m, senders)
+    return o ? { ...m, body: o.body, from: o.from, ...o.meta } : null
+  }
 }
 
 const bodyHash = (body: string) => createHash('sha256').update(body).digest('hex')

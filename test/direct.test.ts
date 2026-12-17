@@ -101,6 +101,40 @@ test('direct inbox entries carry the machine, like the relay adds', async () => 
   expect(phone.open('up', body.inbox[0], [machine.pub])?.body).toEqual({ text: 'done' })
 })
 
+test('prediction controls travel over direct pairing and the reply is sealed to the phone', async () => {
+  const { w, phone, machine, handle, request } = setup()
+  w.db.run(
+    "update sessions set agent = 'codex', agent_desktop = 1, can_receive = 1, announced = 1, last_turn_id = 'turn-1' where id = 's1'",
+  )
+  w.predictionProvider = {
+    id: 'native',
+    availability: async () => ({ available: true, generatesText: true }),
+    request: async () => ({ status: 'completed', text: 'Direct suggestion' }),
+  } as any
+  await w.probePrediction()
+  w.db.run('delete from outbox')
+
+  const m = msg('prediction_request', {
+    request_id: 'r1', source_turn_id: 'turn-1', provider: 'native', opt_in: true,
+    expires_at: Date.now() + 8_000,
+  })
+  m.machine = 'mac'
+  let res = await handle(request({
+    after: 0, outbox: [{ ...m, body: phone.seal('down', m, [machine.pub]) }], wait: 0,
+  }), '192.168.1.9')
+  expect((await res.json()).acked).toEqual([m.id])
+  await Bun.sleep(20)
+
+  res = await handle(request({ after: 0, wait: 0 }), '192.168.1.9')
+  const body = (await res.json()) as any
+  const raw = body.inbox.find((entry: any) => entry.type === 'composer_prediction')
+  const opened = phone.open('up', raw, [machine.pub])
+  expect(opened?.body).toMatchObject({
+    request_id: 'r1', status: 'completed', text: 'Direct suggestion',
+  })
+  expect(raw?.to).toEqual([phone.pub])
+})
+
 test('DirectService opens a port and closes it on stop', async () => {
   const { w, machine } = setup()
   const { DirectService } = await import('../src/watcher')

@@ -51,3 +51,14 @@ test('v1 still seals the body alone, with the session in the associated data', (
   expect(machine.openMessage('down', sent, [phone.pub])).toEqual(m)
   expect(machine.openMessage('down', { ...sent, session_id: 's2' }, [phone.pub])).toBeNull()
 })
+
+test('openMessageFrom exposes the authenticated sender without changing openMessage', () => {
+  const phone = mk(), machine = mk()
+  const m = { id: 'm1', type: 'prediction_request', session_id: 's1', ts: 't', body: { request_id: 'r1' } }
+  const sent = phone.sealMessage('down', m, [machine.pub], 1)
+  expect(machine.openMessageFrom('down', sent, [phone.pub])).toMatchObject({
+    body: { request_id: 'r1' }, from: phone.pub, session_id: 's1',
+  })
+  expect(machine.openMessage('down', sent, [phone.pub])).not.toHaveProperty('from')
+  expect(machine.openMessageFrom('down', sent, [mk().pub])).toBeNull()
+})
