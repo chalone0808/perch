@@ -219,6 +219,13 @@ test('the composer revision ignores spinner and status churn but tracks the inpu
   expect(claudeComposer.read(typed).revision).not.toBe(a.revision)
 })
 
+test('claude: dim text with the caret after it is a draft awaiting repaint', () => {
+  // A fresh bracketed paste can show dim cells before the CLI repaints; the caret has already
+  // moved to the end, unlike a hint whose caret sits at its start.
+  const read = claudeComposer.read(makeGrid({ text: 'Phone draft', dimText: true, cursor: 13 }))
+  expect(read).toMatchObject({ state: 'draft', text: 'Phone draft' })
+})
+
 test('claude: typed spaces with a moved caret are ambiguous', () => {
   expectUnknown(claudeComposer.read(makeGrid({ text: '   ', cursor: 5 })))
 })

@@ -179,18 +179,21 @@ function readWithLayout(
 
   if (PASTE_PLACEHOLDER.test(raw)) return unknown('The CLI collapsed the pasted text.')
 
-  // Spaces past the prompt cannot be distinguished from padding. The caret only sits there if
-  // the user typed them, so treat that as an ambiguous draft rather than an empty input.
-  if (!typed && grid.cursor.col > textStart) {
-    return unknown('Blank input cannot be distinguished from typed spaces.')
-  }
-  if (!typed && lastNonSpace < textStart) {
-    return { state: 'empty', layout: layout.name, revision, text: '' }
-  }
   if (!typed) {
-    // A dim placeholder is not user input. The caret at the prompt start proves it is a hint.
+    if (lastNonSpace < textStart) {
+      // No text at all: a caret past the prompt cannot be told apart from typed spaces.
+      if (grid.cursor.col > textStart) {
+        return unknown('Blank input cannot be distinguished from typed spaces.')
+      }
+      return { state: 'empty', layout: layout.name, revision, text: '' }
+    }
+    // Dim text is a placeholder or suggestion, unless the caret sits after all of it: a fresh
+    // bracketed paste can repaint dim for a moment while the caret has already moved to the end.
     if (grid.cursor.col <= textStart) {
       return { state: 'empty', layout: layout.name, revision, text: '' }
+    }
+    if (grid.cursor.col > lastNonSpace) {
+      return { state: 'draft', layout: layout.name, revision, text: raw }
     }
     return unknown('Only a hint is visible, but the caret is not at its start.')
   }
