@@ -80,6 +80,35 @@ function composerSitsInFooter(grid: ComposerGrid, row: number, glyph: string): b
   return true
 }
 
+/// Claude Code pads its prompt with U+00A0 (and some terminals use other Unicode spaces), so
+/// "space" for the composer is any of these padding characters, not just U+0020.
+const PADDING = new Set([' ', '\u00a0', '\u202f', '\u2007'])
+const isPadding = (ch: string | undefined) => ch !== undefined && PADDING.has(ch)
+
+/// A composer-only revision. The screen revision advances on every PTY byte (spinners, status
+/// bars, cursor blink), which would invalidate a prepared token before it could be used. Binding
+/// to the prompt row's cells, the caret and the input modes captures exactly what a transfer
+/// must not race with.
+function composerRevision(grid: ComposerGrid, promptRow: number, glyph: string): number {
+  let hash = 2166136261
+  const mix = (text: string) => {
+    for (const ch of text) {
+      hash ^= ch.codePointAt(0) ?? 0
+      hash = Math.imul(hash, 16777619)
+    }
+  }
+  const row = grid.lines[promptRow] ?? []
+  if (row.length > 0) {
+    for (const cell of row) {
+      mix(cell.cont ? '\u0001' : cell.ch)
+      mix(cell.dim ? 'd' : 'n')
+    }
+  }
+  mix(`${glyph}|${grid.cursor.row},${grid.cursor.col}|${grid.bracketedPaste ? 1 : 0}` +
+      `|${grid.menu ? 1 : 0}|${grid.settled ? 1 : 0}`)
+  return hash >>> 0
+}
+
 /// The glyph's cell, allowing a framed composer (`│ ❯ … │`) where a border or padding precedes
 /// it. Anything else before the glyph means this is not a live input row.
 function glyphColumn(row: ComposerCell[], glyph: string): number {
@@ -87,7 +116,7 @@ function glyphColumn(row: ComposerCell[], glyph: string): number {
     const cell = row[i]
     if (!cell || cell.cont) continue
     if (cell.ch === glyph) return i
-    if (cell.ch === ' ' || VERTICAL_BORDER.has(cell.ch)) continue
+    if (isPadding(cell.ch) || VERTICAL_BORDER.has(cell.ch)) continue
     return -1
   }
   return -1
@@ -119,8 +148,10 @@ function readWithLayout(
   const framed = row.slice(0, promptCol).some((cell) => VERTICAL_BORDER.has(cell.ch))
   // The glyph is followed by exactly one author-space in both layouts. If it is not, the row is
   // probably an echoed transcript line and not the live input.
+  const revision = composerRevision(grid, promptRow, layout.glyph)
+  // One author-space belongs to the prompt, not the draft.
   let textStart = promptCol + 1
-  if (row[textStart]?.ch === ' ') textStart++
+  if (isPadding(row[textStart]?.ch)) textStart++
   if (textStart >= grid.cols) return unknown('The composer is clipped at the right edge.')
   if (grid.cursor.col >= grid.cols) return unknown('The caret is clipped at the right edge.')
   if (!composerSitsInFooter(grid, promptRow, layout.glyph)) return unknown('Unrecognized content below the composer.')
@@ -138,7 +169,7 @@ function readWithLayout(
     const cell = row[c]
     if (!cell || cell.cont) continue
     if (framed && VERTICAL_BORDER.has(cell.ch)) break
-    if (cell.ch === ' ') continue
+    if (isPadding(cell.ch)) continue
     lastNonSpace = c
     if (!cell.dim) typed = true
   }
@@ -154,16 +185,16 @@ function readWithLayout(
     return unknown('Blank input cannot be distinguished from typed spaces.')
   }
   if (!typed && lastNonSpace < textStart) {
-    return { state: 'empty', layout: layout.name, revision: grid.revision, text: '' }
+    return { state: 'empty', layout: layout.name, revision, text: '' }
   }
   if (!typed) {
     // A dim placeholder is not user input. The caret at the prompt start proves it is a hint.
     if (grid.cursor.col <= textStart) {
-      return { state: 'empty', layout: layout.name, revision: grid.revision, text: '' }
+      return { state: 'empty', layout: layout.name, revision, text: '' }
     }
     return unknown('Only a hint is visible, but the caret is not at its start.')
   }
-  return { state: 'draft', layout: layout.name, revision: grid.revision, text: raw }
+  return { state: 'draft', layout: layout.name, revision, text: raw }
 }
 
 /// The last prompt row at or above the caret, with no other candidate between it and the caret.

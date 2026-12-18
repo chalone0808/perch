@@ -67,7 +67,7 @@ const expectUnknown = (read: ComposerRead) => {
 
 test('claude: an empty composer with the caret after the prompt is empty', () => {
   const read = claudeComposer.read(makeGrid({ cursor: 2 }))
-  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+  expect(read).toMatchObject({ state: 'empty', layout: 'claude-2.x', text: '' })
 })
 
 test('claude: a dim placeholder is a hint, not a draft', () => {
@@ -77,7 +77,7 @@ test('claude: a dim placeholder is a hint, not a draft', () => {
 
 test('claude: typed text is a draft and its exact text is returned', () => {
   const read = claudeComposer.read(makeGrid({ text: 'Phone draft 你好', cursor: 18 }))
-  expect(read).toEqual({ state: 'draft', layout: 'claude-2.x', revision: 42, text: 'Phone draft 你好' })
+  expect(read).toMatchObject({ state: 'draft', layout: 'claude-2.x', text: 'Phone draft 你好' })
 })
 
 test('claude: wide characters read back exactly without trailing padding', () => {
@@ -134,7 +134,7 @@ test('claude: a framed composer with a border row and shortcut hint is recognize
   grid.lines[9][2] = cell('❯')
   grid.lines[9][3] = cell(' ')
   const read = claudeComposer.read(grid)
-  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+  expect(read).toMatchObject({ state: 'empty', layout: 'claude-2.x', text: '' })
 })
 
 test('claude: the real status and permissions footer is recognized', () => {
@@ -148,7 +148,7 @@ test('claude: the real status and permissions footer is recognized', () => {
     '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
   ], 8, 2)
   const read = claudeComposer.read(grid)
-  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+  expect(read).toMatchObject({ state: 'empty', layout: 'claude-2.x', text: '' })
 })
 
 test('claude: a framed draft reads back exactly', () => {
@@ -201,6 +201,24 @@ test('a second prompt glyph below the composer is ambiguous', () => {
   expectUnknown(codexComposer.read(grid))
 })
 
+test('claude: the non-breaking author-space is padding, not a draft', () => {
+  const grid = gridWithRows([...Array(9).fill(''), '❯\u00a0', '────', '  ? for shortcuts'], 9, 2)
+  expect(claudeComposer.read(grid)).toMatchObject({ state: 'empty', text: '' })
+})
+
+test('the composer revision ignores spinner and status churn but tracks the input', () => {
+  const base = makeGrid({ cursor: 2 })
+  const churned = makeGrid({ cursor: 2 })
+  churned.revision = base.revision + 50_000
+  churned.version = base.version + 1
+  churned.lines[0][0] = cell('x') // a spinner redraw above the composer
+  const a = claudeComposer.read(base)
+  const b = claudeComposer.read(churned)
+  expect(a.revision).toBe(b.revision)
+  const typed = makeGrid({ text: 'hi', cursor: 4 })
+  expect(claudeComposer.read(typed).revision).not.toBe(a.revision)
+})
+
 test('claude: typed spaces with a moved caret are ambiguous', () => {
   expectUnknown(claudeComposer.read(makeGrid({ text: '   ', cursor: 5 })))
 })
@@ -232,7 +250,7 @@ test('claude: a password prompt is never a composer', () => {
 
 test('codex uses its own prompt glyph', () => {
   const read = codexComposer.read(makeGrid({ glyph: '›', cursor: 2 }))
-  expect(read).toEqual({ state: 'empty', layout: 'codex-0.x', revision: 42, text: '' })
+  expect(read).toMatchObject({ state: 'empty', layout: 'codex-0.x', text: '' })
   expectUnknown(claudeComposer.read(makeGrid({ glyph: '›', cursor: 2 })))
 })
 
