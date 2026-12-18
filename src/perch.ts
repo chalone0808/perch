@@ -524,8 +524,8 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     }
     const read = currentRead()
     releaseProtectionIfEmpty(read)
-    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop already holds a draft from Perch.' })
-    if (read.state === 'draft') return marked({ ok: false, status: 'conflict', reason: 'The laptop already has a draft.' })
+    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop has unsent text in its input. Clear it there, then try again.' })
+    if (read.state === 'draft') return marked({ ok: false, status: 'conflict', reason: 'The laptop has unsent text in its input. Clear it there, then try again.' })
     if (read.state !== 'empty') return marked({ ok: false, status: 'unavailable', reason: read.reason })
     // Bound outstanding tokens; an expired or superseded one can never authorize a write.
     const token = tokens.issue(read.revision, localInput, expires)
@@ -549,12 +549,12 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     const record = tokens.consume(token) // single use, even when the preconditions below fail
     if (!record) return marked({ ok: false, status: 'conflict', reason: 'The laptop input changed before the draft arrived.' })
     if (record.expires <= Date.now()) return marked({ ok: false, status: 'expired', reason: 'The transfer expired before it reached the laptop.' })
-    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop already holds a draft from Perch.' })
+    if (protection) return marked({ ok: false, status: 'conflict', reason: 'The laptop has unsent text in its input. Clear it there, then try again.' })
     // Everything from this check through the write is synchronous: no local key chunk or other
     // remote operation can interleave between consuming the token and pasting.
     const before = currentRead()
     if (before.state !== 'empty') {
-      return marked({ ok: false, status: 'conflict', reason: 'The laptop already has a draft.' })
+      return marked({ ok: false, status: 'conflict', reason: 'The laptop has unsent text in its input. Clear it there, then try again.' })
     }
     if (before.revision !== record.revision || localInput !== record.localInput) {
       return marked({ ok: false, status: 'conflict', reason: 'The laptop input changed before the draft arrived.' })
