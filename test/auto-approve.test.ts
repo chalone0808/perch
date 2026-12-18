@@ -318,3 +318,30 @@ test('automation falls back to a phone card when the prompt never appears', asyn
   expect(row.expired).toBe(0)
   expect(row.decision).toBeNull()
 })
+
+test('approval automation is advertised for CLI hooks and the ChatGPT app only', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.machine = 'm'
+  w.db.run(
+    'insert into paired_phones (pubkey, name, token_hash, created) values (?, ?, ?, ?)',
+    [PHONE, 'phone', 'token-hash', Date.now()],
+  )
+  const now = new Date().toISOString()
+  for (const [id, agent, desktop] of [
+    ['cli', 'claude', 0],
+    ['desk', 'codex', 1],
+    ['ag', 'antigravity', 1],
+  ] as const) {
+    w.db.run(
+      `insert into sessions (id, cwd, keys, composer, updated, agent, agent_desktop, ended, announced)
+        values (?, '/x', null, null, ?, ?, ?, 0, 1)`,
+      [id, now, agent, desktop],
+    )
+  }
+  w.snapshotTo(PHONE)
+  const starts = out(w).filter((m) => m.type === 'session_start')
+  const supported = Object.fromEntries(starts.map((m) => [m.session_id, m.body.auto_approve_supported]))
+  expect(supported.cli).toBe(true)
+  expect(supported.desk).toBe(true)
+  expect(supported.ag).toBe(false)
+})

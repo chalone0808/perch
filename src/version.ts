@@ -16,7 +16,7 @@
 // 0.5.18 adds one-time Continue on laptop draft transfer for attached Claude Code and Codex CLI
 // sessions. The draft is pasted once into an empty composer and never submitted.
 // 0.5.19 adds per-chat approval automation (`off`/`safe`/`all`), enforced while Away.
-export const VERSION = '0.5.19'
+export const VERSION = '0.5.20'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.

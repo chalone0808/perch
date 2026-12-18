@@ -1126,24 +1126,35 @@ export class Watcher {
     can_receive_reason?: string
     composer_predictions?: Record<string, unknown>
     composer_transfer?: Record<string, unknown>
+    auto_approve_supported: boolean
   } {
     if (!desktop) {
       // One-time draft transfer is implemented for the two CLI layouts the composer reader can
       // positively identify. A launcher without a composer socket advertises nothing.
       const name = (agent ?? 'claude').toLowerCase()
       if (composer && (name === 'claude' || name === 'codex')) {
-        return { can_receive_prompts: true, composer_transfer: { supported: true, agents: ['claude', 'codex'] } }
+        return {
+          can_receive_prompts: true,
+          composer_transfer: { supported: true, agents: ['claude', 'codex'] },
+          auto_approve_supported: true,
+        }
       }
-      return { can_receive_prompts: true }
+      return { can_receive_prompts: true, auto_approve_supported: true }
     }
     const status = this.desktopPromptStatus(agent)
+    // Approval hooks answer a CLI directly; the ChatGPT app registers a PermissionRequest hook
+    // too, so it is offered the same setting. Antigravity Desktop exposes no permission hook and
+    // stays without approval automation.
+    const autoApproveSupported = (agent ?? '').toLowerCase() === 'codex'
     const body: {
       can_receive_prompts: boolean
       can_receive_reason?: string
       composer_predictions?: Record<string, unknown>
       composer_transfer?: Record<string, unknown>
+      auto_approve_supported: boolean
     } = {
       can_receive_prompts: status.available,
+      auto_approve_supported: autoApproveSupported,
       ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
     }
     // Composer predictions are only meaningful for a ChatGPT app conversation. `supported`
