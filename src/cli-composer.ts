@@ -64,17 +64,49 @@ function firstNonSpace(row: ComposerCell[] | undefined, from = 0): number {
   return -1
 }
 
-/// True when every cell after the prompt is blank or dim. A CLI footer hint sits below the
-/// composer; transcript output below it is neither, so this is safe unless the CLI changes shape.
-function tailIsDimOrBlank(grid: ComposerGrid, row: number): boolean {
+const VERTICAL_BORDER = new Set(['│', '┃', '║', '|'])
+const BORDER_ONLY = /^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼╎╏┆┇╌╍║═▀▄█▁▔|+\-=]+$/
+
+/// Status/hint lines both supported CLIs draw under the composer. Only the last few rows are
+/// eligible, so transcript text that happens to contain one of these words still rejects.
+const FOOTER_HINTS: Record<'claude' | 'codex', RegExp> = {
+  claude: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|shift\s*\+\s*(?:tab|enter)|accept edits|bypass permissions|plan mode|context left|tokens|newline|⏵|⏎/i,
+  codex: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|tab to queue|context left|model|gpt-|o[34]-|newline|openai|codex|⏎/i,
+}
+
+/// True when everything after the prompt is blank/dim, a border row, or a recognized status line
+/// in the footer. Transcript output is none of those, so an unexpected line still rejects.
+function tailIsKnownChrome(grid: ComposerGrid, row: number, layoutName: string): boolean {
+  const family = layoutName.startsWith('claude') ? 'claude' : 'codex'
   for (let r = row + 1; r < grid.rows; r++) {
-    const line = grid.lines[r]
-    for (const cell of line ?? []) {
+    const line = grid.lines[r] ?? []
+    let hasContent = false
+    let allDim = true
+    for (const cell of line) {
       if (cell.cont || cell.ch === ' ') continue
-      if (!cell.dim) return false
+      hasContent = true
+      if (!cell.dim) allDim = false
     }
+    if (!hasContent || allDim) continue
+    const text = rowText(line).trim()
+    if (BORDER_ONLY.test(text)) continue
+    if (r >= grid.rows - 3 && text.length <= 120 && FOOTER_HINTS[family].test(text)) continue
+    return false
   }
   return true
+}
+
+/// The glyph's cell, allowing a framed composer (`│ ❯ … │`) where a border or padding precedes
+/// it. Anything else before the glyph means this is not a live input row.
+function glyphColumn(row: ComposerCell[], glyph: string): number {
+  for (let i = 0; i < Math.min(row.length, 4); i++) {
+    const cell = row[i]
+    if (!cell || cell.cont) continue
+    if (cell.ch === glyph) return i
+    if (cell.ch === ' ' || VERTICAL_BORDER.has(cell.ch)) continue
+    return -1
+  }
+  return -1
 }
 
 function readWithLayout(
@@ -96,15 +128,18 @@ function readWithLayout(
     return unknown('The draft wraps across lines; continue at the laptop.')
   }
   const row = grid.lines[promptRow]
-  const promptCol = firstNonSpace(row)
-  if (promptCol < 0 || row[promptCol].ch !== layout.glyph) return unknown(`No ${layout.name} composer found.`)
+  const promptCol = glyphColumn(row, layout.glyph)
+  if (promptCol < 0) return unknown(`No ${layout.name} composer found.`)
+  // A framed composer (`│ ❯ … │`) puts a border cell before the glyph; treat a trailing border
+  // cell as the end of the input rather than part of it.
+  const framed = row.slice(0, promptCol).some((cell) => VERTICAL_BORDER.has(cell.ch))
   // The glyph is followed by exactly one author-space in both layouts. If it is not, the row is
   // probably an echoed transcript line and not the live input.
   let textStart = promptCol + 1
   if (row[textStart]?.ch === ' ') textStart++
   if (textStart >= grid.cols) return unknown('The composer is clipped at the right edge.')
   if (grid.cursor.col >= grid.cols) return unknown('The caret is clipped at the right edge.')
-  if (!tailIsDimOrBlank(grid, promptRow)) return unknown('Unrecognized content below the composer.')
+  if (!tailIsKnownChrome(grid, promptRow, layout.name)) return unknown('Unrecognized content below the composer.')
 
   // Slicing must stay in cell coordinates. `rowText` skips continuation cells, so using a string
   // index would drift by one for every wide character (CJK, emoji) and pull trailing padding into
@@ -118,6 +153,7 @@ function readWithLayout(
   for (let c = textStart; c < grid.cols; c++) {
     const cell = row[c]
     if (!cell || cell.cont) continue
+    if (framed && VERTICAL_BORDER.has(cell.ch)) break
     if (cell.ch === ' ') continue
     lastNonSpace = c
     if (!cell.dim) typed = true
@@ -150,8 +186,7 @@ function readWithLayout(
 function findPromptRow(grid: ComposerGrid, glyph: string, cursorRow: number): number {
   if (cursorRow < 0 || cursorRow >= grid.rows) return -1
   const row = grid.lines[cursorRow]
-  const col = firstNonSpace(row)
-  if (col >= 0 && row[col].ch === glyph) return cursorRow
+  if (glyphColumn(row, glyph) >= 0) return cursorRow
   return -1
 }
 

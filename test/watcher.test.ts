@@ -135,6 +135,29 @@ test('draft transfer pastes nothing itself, protects the input and reports appli
   } finally { server.stop(true) }
 })
 
+test('an expired duplicate keeps the applied receipt instead of overwriting it', async () => {
+  const { w, server } = await draftSetup()
+  try {
+    const expires = Date.now() + 10_000
+    w.receive(msg('draft_write', { action: 'prepare', request_id: 'p1', expires_at: expires }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'ready'))).toBe(true)
+    w.receive(msg('draft_write', {
+      action: 'transfer', request_id: 't1', token: 'tok', text: 'Phone draft', expires_at: expires,
+    }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).some((m: any) => m.body?.status === 'applied'))).toBe(true)
+    const before = liveDraftResults(w).filter((m: any) => m.body?.ref === 't1').length
+    // A delayed replay after the deadline must return the known outcome, not `expired`.
+    w.receive(msg('draft_write', {
+      action: 'transfer', request_id: 't1', token: 'tok', text: 'Phone draft', expires_at: Date.now() - 60_000,
+    }), KEY_A)
+    expect(await waitFor(() => liveDraftResults(w).filter((m: any) => m.body?.ref === 't1').length > before)).toBe(true)
+    const replay = liveDraftResults(w).filter((m: any) => m.body?.ref === 't1').at(-1) as any
+    expect(replay.body.status).toBe('applied')
+    const receipt = w.db.query('select status from draft_receipts where request_id = ?').get('t1') as { status: string }
+    expect(receipt.status).toBe('applied')
+  } finally { server.stop(true) }
+})
+
 test('a watcher restart re-adopts the launcher protection', async () => {
   const { w, server } = await draftSetup()
   try {

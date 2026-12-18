@@ -427,7 +427,9 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   // Continue-on-laptop is only for an attached terminal with local keyboard input. A phone-started
   // (`PERCH_START_REF`) session has no local input, redirects output to a log, and must not create
   // a composer surface at all.
-  const attached = !process.env.PERCH_START_REF && !!process.stdin?.isTTY
+  // A redirected stdout means the terminal is not the user's screen: the draft would be written
+  // into a log. Both directions must be real terminals before the composer surface exists.
+  const attached = !process.env.PERCH_START_REF && !!process.stdin?.isTTY && !!process.stdout?.isTTY
   const composerSock = `${HOME}/keys/${process.pid}.composer.sock`
   const launcherId = `launch_${randomBytes(16).toString('base64url')}`
   const composer = adapter.composer
@@ -467,7 +469,7 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     operation = run.then(() => {}, () => {})
     return run
   }
-  let protection: { requestId: string; at: number } | null = null
+  let protection: { requestId: string; at: number; seenDraft: boolean } | null = null
   // Increments before each local key chunk is forwarded. A token is bound to it, so a local edit
   // invalidates remote ownership even when the redraw looks the same.
   let localInput = 0
@@ -482,10 +484,16 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     perch_composer: 1, protocol: COMPOSER_PROTOCOL, launcher: launcherId, ...body,
   }, status)
 
-  // Protection is released only when the launcher itself observes a settled empty input. A lease
-  // or watcher restart proves nothing, and an uncertain read must keep the guard.
+  // Protection is released only after the launcher has actually seen the transferred draft and
+  // then a settled empty input. A slow redraw can still show the old empty frame for seconds after
+  // the paste; releasing on that frame would let a second remote write reach the fresh draft.
   const releaseProtectionIfEmpty = (read: ComposerRead) => {
     if (!protection) return
+    if (read.state === 'draft') {
+      protection.seenDraft = true
+      return
+    }
+    if (!protection.seenDraft) return
     if (Date.now() - protection.at < 1000) return
     if (read.state === 'empty') protection = null
   }
@@ -551,7 +559,7 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     if (before.revision !== record.revision || localInput !== record.localInput) {
       return marked({ ok: false, status: 'conflict', reason: 'The laptop input changed before the draft arrived.' })
     }
-    protection = { requestId, at: Date.now() }
+    protection = { requestId, at: Date.now(), seenDraft: false }
     term.write(bracketedPaste(validated.text))
     // Wait for the destination to settle, then require exact readback. A socket write alone proves
     // nothing, and a mismatch leaves both copies intact rather than retrying or rolling back.
@@ -573,7 +581,10 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
       else { read = next; stable = 0 }
       if (stable >= 2) break
     }
-    if (readbackMatches(read, validated.text)) return marked({ ok: true, status: 'applied', revision: read.revision })
+    if (readbackMatches(read, validated.text)) {
+      if (protection) protection.seenDraft = true
+      return marked({ ok: true, status: 'applied', revision: read.revision })
+    }
     return marked({
       ok: false, status: 'uncertain',
       reason: read.state === 'unknown' ? read.reason : 'The laptop did not show the exact draft.',

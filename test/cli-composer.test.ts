@@ -99,6 +99,74 @@ test('claude: wide characters read back exactly without trailing padding', () =>
   expect(read).toMatchObject({ state: 'draft', text: '你好abc' })
 })
 
+function gridWithRows(rows: string[], cursorRow: number, cursorCol: number): ComposerGrid {
+  const cols = 80
+  const lines: ComposerCell[][] = Array.from({ length: 12 }, () =>
+    Array.from({ length: cols }, () => cell(' ')),
+  )
+  rows.forEach((line, r) => {
+    for (let i = 0; i < line.length && i < cols; i++) lines[r][i] = cell(line[i])
+  })
+  return {
+    cols,
+    rows: 12,
+    cursor: { row: cursorRow, col: cursorCol },
+    version: 10,
+    revision: 42,
+    bracketedPaste: true,
+    settled: true,
+    menu: false,
+    appCursor: false,
+    lines,
+  }
+}
+
+test('claude: a framed composer with a border row and shortcut hint is recognized', () => {
+  const grid = gridWithRows([
+    '│ ❯                 │',
+    '╰───────────────────╯',
+    '  ? for shortcuts',
+  ], 9, 4)
+  for (const [row, text] of grid.lines.map((line, r) => [r, line] as const)) {
+    if (row !== 9) continue
+    for (let i = 0; i < text.length; i++) grid.lines[row][i] = cell(i === 0 || i === 20 ? '│' : ' ')
+  }
+  grid.lines[9][2] = cell('❯')
+  grid.lines[9][3] = cell(' ')
+  const read = claudeComposer.read(grid)
+  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+})
+
+test('claude: a framed draft reads back exactly', () => {
+  const grid = gridWithRows([
+    ...Array(9).fill(''),
+    '│ ❯ Phone draft     │',
+    '╰───────────────────╯',
+    '  ? for shortcuts',
+  ], 9, 15)
+  const read = claudeComposer.read(grid)
+  expect(read).toMatchObject({ state: 'draft', text: 'Phone draft' })
+})
+
+test('codex: a non-dim hint line below the composer is recognized', () => {
+  const grid = gridWithRows([
+    ...Array(9).fill(''),
+    '› Phone draft',
+    '  tab to queue a message',
+  ], 9, 13)
+  const read = codexComposer.read(grid)
+  expect(read).toMatchObject({ state: 'draft', text: 'Phone draft' })
+})
+
+test('a non-chrome transcript line below the composer still rejects', () => {
+  const grid = gridWithRows([
+    ...Array(9).fill(''),
+    '› Phone draft',
+    '  this is transcript output from the agent',
+  ], 9, 13)
+  expectUnknown(codexComposer.read(grid))
+})
+
 test('claude: typed spaces with a moved caret are ambiguous', () => {
   expectUnknown(claudeComposer.read(makeGrid({ text: '   ', cursor: 5 })))
 })

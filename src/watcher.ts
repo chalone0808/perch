@@ -2305,6 +2305,9 @@ export class Watcher {
     if (!from || !session || !requestId || (action !== 'prepare' && action !== 'transfer')) return
     // The sender is the authenticated decryption key; never trust a body field for it.
     if (!this.pairedPhone(from)) return
+    // A duplicate of an already-answered request returns that outcome even after its deadline.
+    // Checking expiry first let a delayed replay overwrite an `applied` receipt with `expired`.
+    if (this.draftReceipt(from, session, requestId)) return this.duplicateDraftResult(session, from, requestId)
     const expires = this.draftDeadline(body.expires_at)
     if (!expires) {
       this.setDraftReceipt(from, session, requestId, 'expired')
@@ -2742,7 +2745,15 @@ export class Watcher {
     return result.changes === 1
   }
 
+  private static readonly TERMINAL_DRAFT_STATUSES = new Set([
+    'applied', 'uncertain', 'expired', 'conflict', 'unavailable',
+  ])
+
   private setDraftReceipt(phone: string, session: string, requestId: string, status: string) {
+    // A completed outcome is final for its request id. Late expiry or cleanup work must not
+    // rewrite it, or the phone could be told `expired` about a draft that is already on screen.
+    const current = this.draftReceipt(phone, session, requestId)
+    if (current && Watcher.TERMINAL_DRAFT_STATUSES.has(current)) return
     this.db.run(
       `update draft_receipts set status = ? where phone = ? and session = ? and request_id = ?`,
       [status, phone, session, requestId],
@@ -3572,6 +3583,18 @@ export class Watcher {
             rows = rows.slice(0, Math.ceil(rows.length / 2))
             allowGzip = this.relayUploadUntil > Date.now()
             continue
+          }
+          // One row still too large is permanently unshippable. Retire it so it cannot block
+          // every later message, then sync the rest (and the inbox) on this pass.
+          if (sent.res.status === 413 && rows.length === 1) {
+            const row = rows[0] as { seq?: number }
+            if (typeof row.seq === 'number') this.db.run('update outbox set relay_acked = -1 where seq = ?', [row.seq])
+            rows = []
+            allowGzip = this.relayUploadUntil > Date.now()
+            continue
+          }
+          if (sent.res.status === 413 && rows.length === 0) {
+            throw new Error('sync HTTP 413')
           }
           res = sent.res
           break
