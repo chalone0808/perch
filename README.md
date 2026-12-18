@@ -95,7 +95,7 @@ a muted draft in the empty composer. There are two explicit choices:
 
 Suggestions are transient encrypted controls, never transcript rows or pushes,
 and are never sent until you edit and tap Send. The current release is relay
-0.4.8 (protocol 8) and client 0.5.18 (protocol 10); direct pairing needs the new
+0.4.9 (protocol 9) and client 0.5.19 (protocol 11); direct pairing needs the new
 client only. See `docs/cli-draft-transfer.md` for one-time **Continue on laptop**
 draft transfer.
 

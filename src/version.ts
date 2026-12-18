@@ -15,11 +15,14 @@
 // 0.5.17 adds the opt-in Independent provider (bounded visible context to a configured endpoint).
 // 0.5.18 adds one-time Continue on laptop draft transfer for attached Claude Code and Codex CLI
 // sessions. The draft is pasted once into an empty composer and never submitted.
-export const VERSION = '0.5.18'
+// 0.5.19 adds per-chat approval automation (`off`/`safe`/`all`), enforced while Away.
+export const VERSION = '0.5.19'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
 // 9 adds encrypted composer prediction requests and replies (native provider).
 // 10 adds `draft_write`/`draft_result`: one-time phone→CLI draft transfer with a launcher-issued,
 // single-use token. Live sync, previews and suggestions remain a later protocol.
-export const PROTOCOL = 10
+// 11 adds `set_auto_approve`/`auto_approve_result` and the `auto_approve` field on
+// `session_start`, so the phone only offers per-chat automation to a laptop that enforces it.
+export const PROTOCOL = 11

@@ -41,6 +41,10 @@ import {
 } from './independent-predictions'
 import type { ScreenSnapshot } from './screen'
 import { validateTransferText } from './cli-composer'
+import {
+  autoApproveFromDb, autoApproveToDb, autoApprovalAllows, parseAutoApproveLevel,
+  type AutoApproveLevel,
+} from './auto-approve'
 import { VERSION, PROTOCOL } from './version'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
@@ -689,7 +693,7 @@ export class Watcher {
         seq integer primary key autoincrement, session_id text not null, text text not null,
         phone_msg_id text, created integer not null, consumed integer not null default 0);
       create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
-      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text);
+      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text, auto_approve integer not null default 0);
       create table if not exists draft_receipts (
         phone text not null, session text not null, request_id text not null,
         status text not null, created integer not null,
@@ -698,7 +702,8 @@ export class Watcher {
         id text primary key, session_id text not null, tool text, input text,
         created integer not null, last_poll integer not null,
         decision text, decided_at integer, expired integer not null default 0,
-        terminal integer not null default 0);
+        terminal integer not null default 0,
+        auto_approved integer not null default 0);
       create table if not exists kv (k text primary key, v text);
       create table if not exists paired_phones (
         pubkey text primary key, name text not null,
@@ -742,12 +747,18 @@ export class Watcher {
     if (!sessionCols.has('can_receive')) this.db.run('alter table sessions add column can_receive integer')
     // The last COMPLETED Codex turn, from the Stop hook's own turn_id. Never inferred.
     if (!sessionCols.has('last_turn_id')) this.db.run('alter table sessions add column last_turn_id text')
+    // Per-chat approval automation: 0 off, 1 read-only allowlist, 2 every approval. Persisted so
+    // a watcher restart keeps the level the phone chose.
+    if (!sessionCols.has('auto_approve')) this.db.run('alter table sessions add column auto_approve integer not null default 0')
 
     const permCols = new Set(
       (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
     )
     // CLI approvals the terminal owns: the phone answer is relayed as a key, not hook output.
     if (!permCols.has('terminal')) this.db.run('alter table pending_perms add column terminal integer not null default 0')
+    // A terminal approval answered by the session's own automation. Its row stays pending so the
+    // prompt is found and deduped, but it is never replayed to a phone as a card.
+    if (!permCols.has('auto_approved')) this.db.run('alter table pending_perms add column auto_approved integer not null default 0')
 
     let directId = this.get('direct_id')
     if (!directId) {
@@ -859,8 +870,8 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id from sessions where ended = 0 and announced = 1 order by updated desc`)
-      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id, auto_approve from sessions where ended = 0 and announced = 1 order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null; auto_approve: number }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
         cwd: s.cwd,
@@ -869,15 +880,17 @@ export class Watcher {
         agent_desktop: s.agent_desktop === 1,
         ...this.capabilityBody(s.agent, s.agent_desktop === 1, s.composer),
         ...(s.last_turn_id ? { last_turn_id: s.last_turn_id } : {}),
+        ...this.autoApproveField(s.auto_approve),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
     for (const [request_id, p] of this.perms) {
       this.emit('needs_attention', p.session, { request_id, tool_name: p.tool, tool_input: p.input }, false, to, true)
     }
-    // Polled approvals live in pending_perms, not this.perms; replay the live ones too.
+    // Polled approvals live in pending_perms, not this.perms; replay the live ones too. An
+    // automation-answered terminal prompt is pending for dedupe, not for the phone.
     const pending = this.db.query(
-      `select id, session_id, tool, input from pending_perms where decision is null and expired = 0`,
+      `select id, session_id, tool, input from pending_perms where decision is null and expired = 0 and auto_approved = 0`,
     ).all() as { id: string; session_id: string; tool: string; input: string }[]
     for (const p of pending) {
       if (this.perms.has(p.id)) continue
@@ -991,8 +1004,8 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id, auto_approve from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null; auto_approve: number | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     // A new launcher process for the same session id is a new terminal: the old draft and the
@@ -1019,15 +1032,16 @@ export class Watcher {
     const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id)
-        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?)`,
-      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null],
+        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id, auto_approve)
+        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?)`,
+      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0],
     )
     if (announced) {
       this.emit('session_start', session_id, {
         cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
         ...capability,
         ...(existing?.last_turn_id ? { last_turn_id: existing.last_turn_id } : {}),
+        ...this.autoApproveField(existing?.auto_approve),
       })
       this.refreshCommands(session_id, cwd, true)
     }
@@ -1225,15 +1239,16 @@ export class Watcher {
   /// did not change, so `refreshCapabilities` would skip these rows.
   private refreshPredictionCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, last_turn_id from sessions
+      `select id, cwd, agent, last_turn_id, auto_approve from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1 and lower(agent) = 'codex'`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null; auto_approve: number }[]
     for (const r of rows) {
       this.emit('session_start', r.id, {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'codex',
         agent_desktop: true,
         ...this.capabilityBody(r.agent, true),
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
+        ...this.autoApproveField(r.auto_approve),
       })
     }
   }
@@ -1474,8 +1489,8 @@ export class Watcher {
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
   /// by an app's own model requests stay invisible until then.
   announce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id from sessions where id = ?')
-      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null } | null
+    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id, auto_approve from sessions where id = ?')
+      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null; auto_approve: number } | null
     if (!row || row.announced === 1) return
     const capability = this.capabilityBody(row.agent, row.agent_desktop === 1)
     this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [capability.can_receive_prompts ? 1 : 0, session_id])
@@ -1483,6 +1498,7 @@ export class Watcher {
       cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude', agent_desktop: row.agent_desktop === 1,
       ...capability,
       ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
+      ...this.autoApproveField(row.auto_approve),
     })
     this.refreshCommands(session_id, row.cwd, true)
   }
@@ -1492,9 +1508,9 @@ export class Watcher {
   /// because `session_start` is the only message that carries capabilities.
   refreshCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, can_receive, last_turn_id from sessions
+      `select id, cwd, agent, can_receive, last_turn_id, auto_approve from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null; auto_approve: number }[]
     for (const r of rows) {
       const capability = this.capabilityBody(r.agent, true)
       const canReceive = capability.can_receive_prompts ? 1 : 0
@@ -1504,6 +1520,7 @@ export class Watcher {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'claude',
         agent_desktop: true, ...capability,
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
+        ...this.autoApproveField(r.auto_approve),
       })
       // A sidecar that just became healthy must not leave prompts queued until an unrelated
       // presence or hook event. The worker itself re-checks the gate and health.
@@ -1638,7 +1655,9 @@ export class Watcher {
     // Terminal-owned cards close too: the tool running proves the keyboard answered, even when a
     // phone tap already stored a decision that was waiting for the prompt to appear.
     const rows = this.db.query(
-      'select id from pending_perms where session_id = ? and expired = 0 and (decision is null or terminal = 1)',
+      `select id from pending_perms
+        where session_id = ? and expired = 0
+          and (decision is null or (terminal = 1 and auto_approved = 0))`,
     ).all(session_id) as { id: string }[]
     const now = Date.now()
     for (const r of rows) {
@@ -1852,10 +1871,81 @@ export class Watcher {
     return this.flush(session_id)
   }
 
+  /// The session's persisted automation level. A missing row means off.
+  autoApproveLevel(session_id: string): AutoApproveLevel {
+    const row = this.db.query('select auto_approve from sessions where id = ?').get(session_id) as
+      { auto_approve: number } | null
+    return autoApproveFromDb(row?.auto_approve)
+  }
+
+  /// The wire field. Every `session_start` reflects the current state, so off is omitted.
+  autoApproveField(value: unknown): { auto_approve?: 'safe' | 'all' } {
+    const level = autoApproveFromDb(value)
+    return level === 'off' ? {} : { auto_approve: level }
+  }
+
+  /// Automation answers only while the person is away from the keyboard; at Home the terminal
+  /// keeps its own prompt even in `all` mode.
+  private autoApproves(session_id: string, tool_name: unknown): boolean {
+    return this.away && autoApprovalAllows(this.autoApproveLevel(session_id), tool_name)
+  }
+
+  /// A phone this machine is currently paired with. Direct pairings live in `paired_phones`;
+  /// relay pairings arrive in the relay's live phone list, so both count.
+  private pairedPhone(pubkey: string | undefined): boolean {
+    return !!pubkey && (this.phones() ?? []).some((p) => p.pubkey === pubkey)
+  }
+
+  /// Per-chat automation from a paired phone. The result goes only to the sender; the new level
+  /// is re-announced to every phone because `session_start` carries the persisted state. Any
+  /// other sender (an unpaired key, a direct injection without an identity) is ignored.
+  setAutoApprove(m: Msg, from?: string) {
+    const session_id = m.session_id
+    if (!session_id || !from || !this.pairedPhone(from)) return
+    const level = parseAutoApproveLevel(m.body?.level)
+    // The phone's control waiter is keyed by the request ref in the body, not the row id.
+    const ref = typeof m.body?.ref === 'string' && m.body.ref.length <= 64 ? m.body.ref : m.id
+    const row = this.db.query('select ended from sessions where id = ?').get(session_id) as
+      { ended: number } | null
+    const reply = (ok: boolean, error?: string) => this.emit('auto_approve_result', session_id, {
+      ref, ok, level: this.autoApproveLevel(session_id), ...(error ? { error } : {}),
+    }, false, [from])
+    if (!level) return reply(false, 'invalid level')
+    const expires = typeof m.body?.expires_at === 'number' ? m.body.expires_at : null
+    if (expires !== null && (!Number.isFinite(expires) || expires <= Date.now())) {
+      return reply(false, 'expired')
+    }
+    if (!row) return reply(false, 'unknown session')
+    if (row.ended) return reply(false, 'session ended')
+    this.db.run('update sessions set auto_approve = ? where id = ?', [autoApproveToDb(level), session_id])
+    reply(true)
+    this.reannounce(session_id)
+  }
+
+  /// Re-sends the full `session_start` body after a state change with no hook of its own, so
+  /// every paired phone reconciles the level it shows.
+  private reannounce(session_id: string) {
+    const row = this.db.query('select cwd, agent, agent_desktop, composer, announced, last_turn_id, auto_approve from sessions where id = ?')
+      .get(session_id) as {
+        cwd: string | null; agent: string | null; agent_desktop: number; composer: string | null
+        announced: number; last_turn_id: string | null; auto_approve: number
+      } | null
+    if (!row || row.announced !== 1) return
+    this.emit('session_start', session_id, {
+      cwd: row.cwd, machine: this.machine ?? hostname(), agent: row.agent ?? 'claude',
+      agent_desktop: row.agent_desktop === 1,
+      ...this.capabilityBody(row.agent, row.agent_desktop === 1, row.composer),
+      ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
+      ...this.autoApproveField(row.auto_approve),
+    })
+  }
+
   permission(req: { session_id: string; tool_name: string; tool_input: unknown; keys?: string | null }, signal?: AbortSignal): Promise<Decision | null> {
     this.claim(req.session_id, req.keys ?? null)
     this.setActive(req.session_id, true) // a request exists only inside a turn
     if (!this.away) return Promise.resolve(null) // home: normal terminal prompt
+    // Automation answers inline, so no card is emitted and no phone is notified.
+    if (this.autoApproves(req.session_id, req.tool_name)) return Promise.resolve({ behavior: 'allow' })
     const request_id = randomUUID()
     const started = Date.now()
     this.emit('needs_attention', req.session_id, { request_id, tool_name: req.tool_name, tool_input: req.tool_input })
@@ -1884,17 +1974,41 @@ export class Watcher {
     if (!this.away) return { request_id: null } // home: the terminal's own prompt
     const id = typeof req.request_id === 'string' && req.request_id.length <= 64 ? req.request_id : randomUUID()
     const now = Date.now()
+    const auto = this.autoApproves(req.session_id, req.tool_name)
     // A CLI that owns its approval prompt keeps it: the hook returns no verdict so the prompt is
     // drawn, and a phone answer is relayed later as the agent's own shortcut key.
     if (this.approvalRelay(req.session_id)) {
+      // The row is still inserted (a terminal prompt needs dedupe and prompt detection), but an
+      // automation-answered request gets no card and is marked so snapshots never replay it.
       const fresh = this.db.run(
-        `insert or ignore into pending_perms (id, session_id, tool, input, created, last_poll, terminal) values (?, ?, ?, ?, ?, ?, 1)`,
-        [id, req.session_id, String(req.tool_name ?? ''), JSON.stringify(req.tool_input ?? null), now, now],
+        `insert or ignore into pending_perms (id, session_id, tool, input, created, last_poll, terminal, auto_approved) values (?, ?, ?, ?, ?, ?, 1, ?)`,
+        [id, req.session_id, String(req.tool_name ?? ''), JSON.stringify(req.tool_input ?? null), now, now, auto ? 1 : 0],
       ).changes
-      if (fresh) this.emit('needs_attention', req.session_id, { request_id: id, tool_name: req.tool_name, tool_input: req.tool_input })
-      else this.db.run('update pending_perms set last_poll = ? where id = ?', [now, id])
-      this.setActive(req.session_id, true)
+      if (fresh) {
+        if (auto) void this.autoAnswerTerminal(id, req.session_id, { behavior: 'allow' })
+        else this.emit('needs_attention', req.session_id, { request_id: id, tool_name: req.tool_name, tool_input: req.tool_input })
+      } else {
+        this.db.run('update pending_perms set last_poll = ? where id = ?', [now, id])
+      }
+      // Automation must not revive a session from a late re-poll; the manual card does own a turn.
+      if (!auto) this.setActive(req.session_id, true)
       return { request_id: id, defer: true }
+    }
+    // A hook-owned approval can be answered immediately. Only a brand-new request qualifies: an
+    // existing pending, decided, or expired row keeps its current outcome instead of being
+    // overridden by a setting that changed mid-request.
+    if (auto) {
+      const existing = this.db.query('select 1 from pending_perms where id = ?').get(id)
+      if (!existing) {
+        const decision: Decision = { behavior: 'allow' }
+        this.db.run(
+          `insert into pending_perms (id, session_id, tool, input, created, last_poll, decision, decided_at)
+            values (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [id, req.session_id, String(req.tool_name ?? ''), JSON.stringify(req.tool_input ?? null),
+            now, now, JSON.stringify(decision), now],
+        )
+        return { request_id: id, decision }
+      }
     }
     const fresh = this.db.run(
       `insert or ignore into pending_perms (id, session_id, tool, input, created, last_poll) values (?, ?, ?, ?, ?, ?)`,
@@ -1952,7 +2066,8 @@ export class Watcher {
   terminalPromptWaitMs = 10_000
 
   private async answerTerminal(m: Msg, requestId: string, session_id: string, decision: Decision) {
-    // A second tap while the first is still waiting for the prompt must not press twice.
+    // A second answer while the first is still waiting for the prompt must not press twice. This
+    // also covers the synthetic automation answer below.
     if (this.terminalAnswers.has(requestId)) return
     this.terminalAnswers.add(requestId)
     try {
@@ -1962,11 +2077,42 @@ export class Watcher {
     }
   }
 
-  private async answerTerminalOnce(m: Msg, requestId: string, session_id: string, decision: Decision) {
+  /// Answers a terminal prompt the session's automation allowed. No phone asked, so there is no
+  /// `decision_result`; the row is expired on failure exactly like a late phone answer.
+  private async autoAnswerTerminal(requestId: string, session_id: string, decision: Decision) {
+    if (this.terminalAnswers.has(requestId)) return
+    this.terminalAnswers.add(requestId)
+    try {
+      await this.answerTerminalOnce(null, requestId, session_id, decision)
+    } finally {
+      this.terminalAnswers.delete(requestId)
+    }
+  }
+
+  /// Turns an automation row into an ordinary phone card when the automated key press could not
+  /// be delivered (slow prompt, switched-off level). The hook keeps polling, so a phone answer
+  /// still lands; returning false means the row was already gone.
+  private autoCardFallback(requestId: string, session_id: string): boolean {
+    const row = this.db.query(
+      'select tool, input, expired from pending_perms where id = ? and decision is null',
+    ).get(requestId) as { tool: string | null; input: string | null; expired: number } | null
+    if (!row || row.expired) return false
+    let input: unknown = null
+    try { input = row.input ? JSON.parse(row.input) : null } catch {}
+    this.db.run('update pending_perms set auto_approved = 0 where id = ?', [requestId])
+    this.setActive(session_id, true)
+    this.emit('needs_attention', session_id, {
+      request_id: requestId, tool_name: row.tool ?? undefined, tool_input: input,
+    })
+    return true
+  }
+
+  /// `m` is null for an automation answer: the key relay is identical, but no phone reply is sent.
+  private async answerTerminalOnce(m: Msg | null, requestId: string, session_id: string, decision: Decision) {
     const expire = (error: string) => {
       this.db.run('update pending_perms set expired = 1, decided_at = ? where id = ? and expired = 0', [Date.now(), requestId])
       this.emit('request_expired', session_id, { request_id: requestId })
-      this.emit('decision_result', session_id, { ref: m.id, ok: false, error })
+      if (m) this.emit('decision_result', session_id, { ref: m.id, ok: false, error })
     }
     if (this.protectedSessions.has(session_id)) return expire('The laptop has an unsent draft.')
     const row = this.db.query('select keys, agent from sessions where id = ?').get(session_id) as
@@ -1989,13 +2135,45 @@ export class Watcher {
       await Bun.sleep(250)
       snap = await this.screen(row.keys)
     }
-    if (!snap || !showing(snap)) return expire('request expired')
+    if (!snap || !showing(snap)) {
+      // Automation saw no prompt in time. Hand the request back as a normal card instead of
+      // expiring it silently: the hook keeps re-polling, and an Away user can still answer.
+      if (!m && this.autoCardFallback(requestId, session_id)) return
+      return expire('request expired')
+    }
+    // Re-check immediately before typing. A row can expire while the prompt is drawn (the user
+    // came back, the hook stopped polling, or another answer landed), and automation must also
+    // stop if Away, the session's level or the approval's ownership changed.
+    if (!stillPending()) {
+      if (m) this.emit('decision_result', session_id, { ref: m.id, ok: false, error: 'request expired' })
+      return
+    }
+    if (!m) {
+      const pendingRow = this.db.query(
+        'select tool, auto_approved from pending_perms where id = ?',
+      ).get(requestId) as { tool: string | null; auto_approved: number } | null
+      if (pendingRow?.auto_approved !== 1) return
+      if (!autoApprovalAllows(this.autoApproveLevel(session_id), pendingRow?.tool)) {
+        if (this.autoCardFallback(requestId, session_id)) return
+        return expire('request expired')
+      }
+      if (!this.away) {
+        // The person is back at the keyboard; leave the terminal's own prompt alone.
+        return expire('request expired')
+      }
+    }
     const action = decision.behavior === 'deny' ? 'deny' : 'approve'
     const key = adapter.approvalKeyFromScreen?.({ lines: lines(snap) }, action) ??
       (action === 'deny' ? adapter.approvalKeys?.deny : adapter.approvalKeys?.approve)
     if (!key) return expire('request expired')
     if (!(await this.type(session_id, [key]))) return expire('session ended')
-    this.emit('decision_result', session_id, { ref: m.id, ok: true })
+    if (m) return this.emit('decision_result', session_id, { ref: m.id, ok: true })
+    // Record the synthetic answer so the prompt's row is settled: the stale sweep must not treat
+    // a long-running approved tool as a vanished hook, and a restart must not press the key again.
+    this.db.run(
+      'update pending_perms set decision = ?, decided_at = ? where id = ? and expired = 0',
+      [JSON.stringify(decision), Date.now(), requestId],
+    )
   }
 
   // A hook re-asks every permWaitMs plus 1-10s of jitter. Missing two whole minutes means it is
@@ -2021,6 +2199,14 @@ export class Watcher {
     const now = Date.now()
     this.db.run('update pending_perms set last_poll = ? where decision is null and expired = 0', [now])
     this.expireStalePermissions(now)
+    // Automation answers are process-local. After a restart the prompt on screen may belong to a
+    // different request (or the user may be back), so expire unfinished automated rows and leave
+    // the terminal's own prompt for the person instead of pressing a key blind.
+    this.db.run(
+      `update pending_perms set expired = 1, decided_at = ?
+        where auto_approved = 1 and decision is null and expired = 0`,
+      [now],
+    )
   }
 
   // Hand pending approvals back to the terminal: the hook returns no decision, so Claude Code
@@ -2483,6 +2669,8 @@ export class Watcher {
         // phone, and `stop`/`interrupt` clears the approvals before typing the queue.
         this.db.run(`update inbox set state = 'queued' where id = ?`, [m.id])
         return void this.flush(s)
+      case 'set_auto_approve':
+        return this.setAutoApprove(m, from)
       case 'decision': {
         if (typeof m.body.request_id !== 'string') return
         const requestId = m.body.request_id
@@ -2715,10 +2903,6 @@ export class Watcher {
     return !this.hasRelayConfig || !this.relayHandshake || this.relayProtocol >= 8
   }
 
-  private pairedPhone(pub: string | undefined): boolean {
-    if (!pub) return false
-    return (this.phones() ?? []).some((p) => p.pubkey === pub)
-  }
 
   /// A deadline is validated before any local clamp. Missing, malformed or already-elapsed values
   /// never authorize work; a far-future value is bounded to 15 seconds.
@@ -3674,7 +3858,7 @@ export type DirectInfo = { port: number; addrs: DirectAddr[] }
 const DIRECT_TYPES = new Set([
   'prompt', 'command', 'decision', 'interrupt', 'presence', 'update', 'terminal', 'keys',
   'start_session', 'end_session', 'get_start_config', 'set_start_config',
-  'prediction_request', 'prediction_cancel', 'draft_write',
+  'prediction_request', 'prediction_cancel', 'draft_write', 'set_auto_approve',
 ])
 
 /// Private IPv4 addresses a phone can reach directly. Loopback, link-local and public addresses
