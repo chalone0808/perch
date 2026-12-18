@@ -137,6 +137,20 @@ test('claude: a framed composer with a border row and shortcut hint is recognize
   expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
 })
 
+test('claude: the real status and permissions footer is recognized', () => {
+  // Captured from Claude Code 2.1.318 on 2026-12-18: border below the composer, then a status
+  // line with emoji segments and a bypass-permissions hint.
+  const grid = gridWithRows([
+    ...Array(8).fill(''),
+    '❯',
+    '────────────────────────────────────────────────────────────────',
+    '  📁 perch | 🤖 deepseek-v4-1-flash-261017[1m] | 🌿 main⚡ | 📊 [████░░░░░░░░░░░] 28.0% (275812/1000k) | 💰 ¥5509.398',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+  ], 8, 2)
+  const read = claudeComposer.read(grid)
+  expect(read).toEqual({ state: 'empty', layout: 'claude-2.x', revision: 42, text: '' })
+})
+
 test('claude: a framed draft reads back exactly', () => {
   const grid = gridWithRows([
     ...Array(9).fill(''),

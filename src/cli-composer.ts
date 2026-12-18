@@ -70,8 +70,8 @@ const BORDER_ONLY = /^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼╎�
 /// Status/hint lines both supported CLIs draw under the composer. Only the last few rows are
 /// eligible, so transcript text that happens to contain one of these words still rejects.
 const FOOTER_HINTS: Record<'claude' | 'codex', RegExp> = {
-  claude: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|shift\s*\+\s*(?:tab|enter)|accept edits|bypass permissions|plan mode|context left|tokens|newline|⏵|⏎/i,
-  codex: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|tab to queue|context left|model|gpt-|o[34]-|newline|openai|codex|⏎/i,
+  claude: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|shift\s*\+\s*(?:tab|enter)|accept edits|bypass|plan mode|context left|tokens|newline|⏵|⏎|📁|📊|📈|💰|🌿|🤖|⚡|🧠|🔋/u,
+  codex: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|tab to queue|context left|model|gpt-|o[34]-|newline|openai|codex|⏎|📁|📊|📈|💰|🌿|🤖|⚡/u,
 }
 
 /// True when everything after the prompt is blank/dim, a border row, or a recognized status line
