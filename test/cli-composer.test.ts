@@ -172,11 +172,31 @@ test('codex: a non-dim hint line below the composer is recognized', () => {
   expect(read).toMatchObject({ state: 'draft', text: 'Phone draft' })
 })
 
-test('a non-chrome transcript line below the composer still rejects', () => {
+test('footer text is not classified; any chrome under the composer is accepted', () => {
+  // Versions and themes change the footer freely. The composer is identified by the cursor on the
+  // prompt row and its bottom position, never by the footer's words.
   const grid = gridWithRows([
     ...Array(9).fill(''),
     '› Phone draft',
-    '  this is transcript output from the agent',
+    '  a brand new status line from a future build',
+  ], 9, 13)
+  expect(codexComposer.read(grid)).toMatchObject({ state: 'draft', text: 'Phone draft' })
+})
+
+test('a composer above the footer region is not treated as live input', () => {
+  const grid = gridWithRows([
+    ...Array(5).fill(''),
+    '› Phone draft',
+    '  status',
+  ], 5, 13)
+  expectUnknown(codexComposer.read(grid))
+})
+
+test('a second prompt glyph below the composer is ambiguous', () => {
+  const grid = gridWithRows([
+    ...Array(9).fill(''),
+    '› Phone draft',
+    '› another prompt',
   ], 9, 13)
   expectUnknown(codexComposer.read(grid))
 })
@@ -197,10 +217,9 @@ test('claude: bracketed paste must be active', () => {
   expectUnknown(claudeComposer.read(makeGrid({ bracketedPaste: false, cursor: 2 })))
 })
 
-test('claude: a menu, an unsettled frame or transcript below the composer is unknown', () => {
+test('claude: a menu or an unsettled frame is unknown', () => {
   expectUnknown(claudeComposer.read(makeGrid({ menu: true, cursor: 2 })))
   expectUnknown(claudeComposer.read(makeGrid({ settled: false, cursor: 2 })))
-  expectUnknown(claudeComposer.read(makeGrid({ secondLine: 'transcript output', cursor: 2 })))
 })
 
 test('claude: a caret on a wrapped continuation row is unknown', () => {

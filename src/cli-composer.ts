@@ -65,33 +65,17 @@ function firstNonSpace(row: ComposerCell[] | undefined, from = 0): number {
 }
 
 const VERTICAL_BORDER = new Set(['│', '┃', '║', '|'])
-const BORDER_ONLY = /^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼╎╏┆┇╌╍║═▀▄█▁▔|+\-=]+$/
 
-/// Status/hint lines both supported CLIs draw under the composer. Only the last few rows are
-/// eligible, so transcript text that happens to contain one of these words still rejects.
-const FOOTER_HINTS: Record<'claude' | 'codex', RegExp> = {
-  claude: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|shift\s*\+\s*(?:tab|enter)|accept edits|bypass|plan mode|context left|tokens|newline|⏵|⏎|📁|📊|📈|💰|🌿|🤖|⚡|🧠|🔋/u,
-  codex: /\? for shortcuts|esc to interrupt|ctrl\s*\+\s*[a-z]|tab to queue|context left|model|gpt-|o[34]-|newline|openai|codex|⏎|📁|📊|📈|💰|🌿|🤖|⚡/u,
-}
-
-/// True when everything after the prompt is blank/dim, a border row, or a recognized status line
-/// in the footer. Transcript output is none of those, so an unexpected line still rejects.
-function tailIsKnownChrome(grid: ComposerGrid, row: number, layoutName: string): boolean {
-  const family = layoutName.startsWith('claude') ? 'claude' : 'codex'
+/// A live composer is pinned to the bottom of a CLI's screen; everything under it is chrome that
+/// changes with every version and theme (borders, model/cost/context bars, permission hints), so
+/// its text is deliberately not classified. The evidence is structural instead: the cursor is on
+/// the prompt row (checked by the caller) and that row sits in the bottom region. A second prompt
+/// glyph below it means two candidate inputs, which is ambiguous.
+function composerSitsInFooter(grid: ComposerGrid, row: number, glyph: string): boolean {
+  const footerRows = grid.rows - 1 - row
+  if (footerRows > 5) return false
   for (let r = row + 1; r < grid.rows; r++) {
-    const line = grid.lines[r] ?? []
-    let hasContent = false
-    let allDim = true
-    for (const cell of line) {
-      if (cell.cont || cell.ch === ' ') continue
-      hasContent = true
-      if (!cell.dim) allDim = false
-    }
-    if (!hasContent || allDim) continue
-    const text = rowText(line).trim()
-    if (BORDER_ONLY.test(text)) continue
-    if (r >= grid.rows - 3 && text.length <= 120 && FOOTER_HINTS[family].test(text)) continue
-    return false
+    if (rowText(grid.lines[r]).includes(glyph)) return false
   }
   return true
 }
@@ -139,7 +123,7 @@ function readWithLayout(
   if (row[textStart]?.ch === ' ') textStart++
   if (textStart >= grid.cols) return unknown('The composer is clipped at the right edge.')
   if (grid.cursor.col >= grid.cols) return unknown('The caret is clipped at the right edge.')
-  if (!tailIsKnownChrome(grid, promptRow, layout.name)) return unknown('Unrecognized content below the composer.')
+  if (!composerSitsInFooter(grid, promptRow, layout.glyph)) return unknown('Unrecognized content below the composer.')
 
   // Slicing must stay in cell coordinates. `rowText` skips continuation cells, so using a string
   // index would drift by one for every wide character (CJK, emoji) and pull trailing padding into
