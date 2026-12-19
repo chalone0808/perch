@@ -139,6 +139,14 @@ try {
 
   const { perchEvent, payload, alsoCheckPermission, defaultOutput } = normalized
   const { session_id, cwd, keys, transcript } = payload
+  // A desktop app's hook is also its permission gate: no decision means Perch is leaving the
+  // request to the app. Antigravity's `allow` hands it back to the IDE's own policy (which may
+  // still prompt); a CLI without a decision keeps its own prompt instead (`ask` for Antigravity,
+  // the overlay for Codex).
+  const permissionOutput = (decision: any | null) =>
+    decision == null && payload.agent_desktop
+      ? (deferOutput(ctx) ?? adapter.formatPermissionOutput(null, ctx))
+      : adapter.formatPermissionOutput(decision, ctx)
 
   switch (perchEvent) {
     case 'noop':
@@ -179,7 +187,7 @@ try {
         const decision = await requestPermission({
           session_id, tool_name: payload.tool_name, tool_input: payload.tool_input, keys,
         })
-        const out = adapter.formatPermissionOutput(decision, ctx)
+        const out = permissionOutput(decision)
         if (out) console.log(JSON.stringify(out))
       } else {
         const out = agentOwnsApprovals ? (deferOutput(ctx) ?? defaultOutput) : defaultOutput
@@ -200,7 +208,7 @@ try {
       const decision = await requestPermission({
         session_id, tool_name: payload.tool_name, tool_input: payload.tool_input, keys,
       })
-      const out = adapter.formatPermissionOutput(decision, ctx)
+      const out = permissionOutput(decision)
       if (out) console.log(JSON.stringify(out))
       break
     }

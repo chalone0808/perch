@@ -18,6 +18,25 @@ export function autoApproveFromDb(value: unknown): AutoApproveLevel {
   return value === 1 ? 'safe' : value === 2 ? 'all' : 'off'
 }
 
+/// Who answers a desktop app's manual approvals — the ones automation did not answer. `app`
+/// keeps the app's own Allow/Deny prompt and permission policy; `phone` gates the request to
+/// Perch, which hides that prompt because the app's hook blocks it until answered. CLI sessions
+/// never use this: their prompt stays in the terminal and a phone answer is relayed as a key.
+export type ManualApprovalsMode = 'app' | 'phone'
+
+export function parseManualApprovalsMode(value: unknown): ManualApprovalsMode | null {
+  return value === 'app' || value === 'phone' ? value : null
+}
+
+export function manualApprovalsToDb(mode: ManualApprovalsMode): number {
+  return mode === 'phone' ? 1 : 0
+}
+
+/// Anything unreadable stays `app`: the safe default never takes the app's own prompt away.
+export function manualApprovalsFromDb(value: unknown): ManualApprovalsMode {
+  return value === 1 ? 'phone' : 'app'
+}
+
 /// Tool names vary by agent (`read_file`, `ReadFile`, `read-file`), so compare the same way for
 /// every spelling: lower case with spaces, underscores and hyphens removed.
 export function normalizeToolName(tool: unknown): string {

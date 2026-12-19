@@ -16,7 +16,9 @@
 // 0.5.18 adds one-time Continue on laptop draft transfer for attached Claude Code and Codex CLI
 // sessions. The draft is pasted once into an empty composer and never submitted.
 // 0.5.19 adds per-chat approval automation (`off`/`safe`/`all`), enforced while Away.
-export const VERSION = '0.5.20'
+// 0.5.21 adds the per-chat manual-approval owner for desktop apps: the app's own prompt stays
+// in charge by default, and a chat can opt into phone gating while Away.
+export const VERSION = '0.5.21'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
@@ -25,4 +27,6 @@ export const VERSION = '0.5.20'
 // single-use token. Live sync, previews and suggestions remain a later protocol.
 // 11 adds `set_auto_approve`/`auto_approve_result` and the `auto_approve` field on
 // `session_start`, so the phone only offers per-chat automation to a laptop that enforces it.
-export const PROTOCOL = 11
+// 12 adds `manual_approvals_supported`/`manual_approvals` to `session_start` and a `manual`
+// field on the existing approval control, so the phone can choose who answers desktop apps.
+export const PROTOCOL = 12

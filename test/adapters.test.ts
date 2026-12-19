@@ -594,7 +594,7 @@ describe('end-to-end hook.ts against Watcher', () => {
     }
   })
 
-  test('Antigravity desktop hook emits agent=antigravity, agent_desktop=true, gates PreToolUse when away, and rejects PTY typing', async () => {
+  test('Antigravity desktop keeps its own PreToolUse answer unless the chat chooses this phone', async () => {
     const env = await startTestWatcher()
     try {
       const pStart = env.runHook(
@@ -613,19 +613,28 @@ describe('end-to-end hook.ts against Watcher', () => {
         .map((r) => JSON.parse(r.json))
       expect(events().map((m) => m.type)).not.toContain('session_start')
 
-      // Away mode + PreToolUse(run_command) -> allow from phone -> auto_approve
+      // Away mode, manual approvals still owned by the app: `allow` hands the tool back to the
+      // IDE's own permission policy, and no phone card is created.
       env.w.away = true
-      const pTool = env.runHook(
-        ['--adapter', 'antigravity', 'tool'],
-        {
-          conversationId: 'ag-desk-1',
-          cwd: '/repo/ide',
-          transcriptPath: '/Users/me/.gemini/antigravity-ide/transcript.jsonl',
-          toolCall: { id: 'tc-1', name: 'run_command', args: { CommandLine: 'bun test' } },
-        },
-        {},
-      )
+      const tool = {
+        conversationId: 'ag-desk-1',
+        cwd: '/repo/ide',
+        transcriptPath: '/Users/me/.gemini/antigravity-ide/transcript.jsonl',
+        toolCall: { id: 'tc-1', name: 'run_command', args: { CommandLine: 'bun test' } },
+      }
+      const pTool = env.runHook(['--adapter', 'antigravity', 'tool'], tool, {})
+      expect(await pTool.exited).toBe(0)
+      expect(JSON.parse((await new Response(pTool.stdout).text()).trim())).toEqual({ decision: 'allow' })
+      expect(env.w.db.query('select 1 from pending_perms where session_id = ?').get('ag-desk-1')).toBeNull()
+      // The tool proves a real turn, so the session is announced now.
+      const startMsg = events().find((m) => m.type === 'session_start')
+      expect(startMsg.body.agent).toBe('antigravity')
+      expect(startMsg.body.agent_desktop).toBe(true)
+      expect(startMsg.body.manual_approvals_supported).toBe(true)
 
+      // Opting the chat into phone-owned manual approvals gates the next tool to the phone.
+      env.w.db.run('update sessions set manual_approvals = 1 where id = ?', ['ag-desk-1'])
+      const pGate = env.runHook(['--adapter', 'antigravity', 'tool'], tool, {})
       let reqId = ''
       for (let i = 0; i < 40 && !reqId; i++) {
         await Bun.sleep(25)
@@ -633,10 +642,6 @@ describe('end-to-end hook.ts against Watcher', () => {
         if (row) reqId = row.id
       }
       expect(reqId).not.toBe('')
-      // The tool proves a real turn, so the session is announced now.
-      const startMsg = events().find((m) => m.type === 'session_start')
-      expect(startMsg.body.agent).toBe('antigravity')
-      expect(startMsg.body.agent_desktop).toBe(true)
       env.w.receive({
         id: 'dec-2',
         ts: new Date().toISOString(),
@@ -645,8 +650,8 @@ describe('end-to-end hook.ts against Watcher', () => {
         body: { request_id: reqId, behavior: 'allow' },
       })
 
-      expect(await pTool.exited).toBe(0)
-      const stdout = await new Response(pTool.stdout).text()
+      expect(await pGate.exited).toBe(0)
+      const stdout = await new Response(pGate.stdout).text()
       expect(JSON.parse(stdout.trim())).toEqual({ decision: 'auto_approve' })
 
       // Attempting to send a phone prompt to a desktop session fails cleanly without PTY

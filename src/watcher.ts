@@ -43,7 +43,8 @@ import type { ScreenSnapshot } from './screen'
 import { validateTransferText } from './cli-composer'
 import {
   autoApproveFromDb, autoApproveToDb, autoApprovalAllows, parseAutoApproveLevel,
-  type AutoApproveLevel,
+  manualApprovalsFromDb, manualApprovalsToDb, parseManualApprovalsMode,
+  type AutoApproveLevel, type ManualApprovalsMode,
 } from './auto-approve'
 import { VERSION, PROTOCOL } from './version'
 
@@ -693,7 +694,7 @@ export class Watcher {
         seq integer primary key autoincrement, session_id text not null, text text not null,
         phone_msg_id text, created integer not null, consumed integer not null default 0);
       create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
-      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text, auto_approve integer not null default 0);
+      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text, auto_approve integer not null default 0, manual_approvals integer not null default 0);
       create table if not exists draft_receipts (
         phone text not null, session text not null, request_id text not null,
         status text not null, created integer not null,
@@ -750,6 +751,9 @@ export class Watcher {
     // Per-chat approval automation: 0 off, 1 read-only allowlist, 2 every approval. Persisted so
     // a watcher restart keeps the level the phone chose.
     if (!sessionCols.has('auto_approve')) this.db.run('alter table sessions add column auto_approve integer not null default 0')
+    // Manual desktop approvals: 0 lets the app answer with its own prompt and policy, 1 gates
+    // them to the phone while Away. Persisted so a restart keeps the chat's choice.
+    if (!sessionCols.has('manual_approvals')) this.db.run('alter table sessions add column manual_approvals integer not null default 0')
 
     const permCols = new Set(
       (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
@@ -870,8 +874,8 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id, auto_approve from sessions where ended = 0 and announced = 1 order by updated desc`)
-      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null; auto_approve: number }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id, auto_approve, manual_approvals from sessions where ended = 0 and announced = 1 order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
         cwd: s.cwd,
@@ -881,6 +885,7 @@ export class Watcher {
         ...this.capabilityBody(s.agent, s.agent_desktop === 1, s.composer),
         ...(s.last_turn_id ? { last_turn_id: s.last_turn_id } : {}),
         ...this.autoApproveField(s.auto_approve),
+        ...this.manualApprovalsField(s.manual_approvals),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
@@ -1004,8 +1009,8 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id, auto_approve from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null; auto_approve: number | null } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null; auto_approve: number | null; manual_approvals: number | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     // A new launcher process for the same session id is a new terminal: the old draft and the
@@ -1032,9 +1037,9 @@ export class Watcher {
     const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id, auto_approve)
-        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?)`,
-      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0],
+        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id, auto_approve, manual_approvals)
+        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?, ?)`,
+      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0, existing?.manual_approvals ?? 0],
     )
     if (announced) {
       this.emit('session_start', session_id, {
@@ -1042,6 +1047,7 @@ export class Watcher {
         ...capability,
         ...(existing?.last_turn_id ? { last_turn_id: existing.last_turn_id } : {}),
         ...this.autoApproveField(existing?.auto_approve),
+        ...this.manualApprovalsField(existing?.manual_approvals),
       })
       this.refreshCommands(session_id, cwd, true)
     }
@@ -1127,6 +1133,7 @@ export class Watcher {
     composer_predictions?: Record<string, unknown>
     composer_transfer?: Record<string, unknown>
     auto_approve_supported: boolean
+    manual_approvals_supported: boolean
   } {
     if (!desktop) {
       // One-time draft transfer is implemented for the two CLI layouts the composer reader can
@@ -1137,24 +1144,31 @@ export class Watcher {
           can_receive_prompts: true,
           composer_transfer: { supported: true, agents: ['claude', 'codex'] },
           auto_approve_supported: true,
+          manual_approvals_supported: false,
         }
       }
-      return { can_receive_prompts: true, auto_approve_supported: true }
+      return { can_receive_prompts: true, auto_approve_supported: true, manual_approvals_supported: false }
     }
     const status = this.desktopPromptStatus(agent)
     // Approval hooks answer a CLI directly; the ChatGPT app registers a PermissionRequest hook
-    // too, so it is offered the same setting. Antigravity Desktop exposes no permission hook and
-    // stays without approval automation.
-    const autoApproveSupported = (agent ?? '').toLowerCase() === 'codex'
+    // too, so it is offered the same setting. Antigravity Desktop's PreToolUse is a policy gate,
+    // not an approval prompt, so it stays without approval automation.
+    const name = (agent ?? '').toLowerCase()
+    const autoApproveSupported = name === 'codex'
+    // Both desktop apps hook their approvals, so the chat can choose who answers the ones
+    // automation leaves alone: the app's own prompt or this phone.
+    const manualApprovalsSupported = name === 'codex' || name === 'antigravity'
     const body: {
       can_receive_prompts: boolean
       can_receive_reason?: string
       composer_predictions?: Record<string, unknown>
       composer_transfer?: Record<string, unknown>
       auto_approve_supported: boolean
+      manual_approvals_supported: boolean
     } = {
       can_receive_prompts: status.available,
       auto_approve_supported: autoApproveSupported,
+      manual_approvals_supported: manualApprovalsSupported,
       ...(!status.available && status.reason ? { can_receive_reason: status.reason } : {}),
     }
     // Composer predictions are only meaningful for a ChatGPT app conversation. `supported`
@@ -1250,9 +1264,9 @@ export class Watcher {
   /// did not change, so `refreshCapabilities` would skip these rows.
   private refreshPredictionCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, last_turn_id, auto_approve from sessions
+      `select id, cwd, agent, last_turn_id, auto_approve, manual_approvals from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1 and lower(agent) = 'codex'`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null; auto_approve: number }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
     for (const r of rows) {
       this.emit('session_start', r.id, {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'codex',
@@ -1260,6 +1274,7 @@ export class Watcher {
         ...this.capabilityBody(r.agent, true),
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
         ...this.autoApproveField(r.auto_approve),
+        ...this.manualApprovalsField(r.manual_approvals),
       })
     }
   }
@@ -1500,8 +1515,8 @@ export class Watcher {
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
   /// by an app's own model requests stay invisible until then.
   announce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id, auto_approve from sessions where id = ?')
-      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null; auto_approve: number } | null
+    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
+      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null; auto_approve: number; manual_approvals: number } | null
     if (!row || row.announced === 1) return
     const capability = this.capabilityBody(row.agent, row.agent_desktop === 1)
     this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [capability.can_receive_prompts ? 1 : 0, session_id])
@@ -1510,6 +1525,7 @@ export class Watcher {
       ...capability,
       ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
       ...this.autoApproveField(row.auto_approve),
+      ...this.manualApprovalsField(row.manual_approvals),
     })
     this.refreshCommands(session_id, row.cwd, true)
   }
@@ -1519,9 +1535,9 @@ export class Watcher {
   /// because `session_start` is the only message that carries capabilities.
   refreshCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, can_receive, last_turn_id, auto_approve from sessions
+      `select id, cwd, agent, can_receive, last_turn_id, auto_approve, manual_approvals from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null; auto_approve: number }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
     for (const r of rows) {
       const capability = this.capabilityBody(r.agent, true)
       const canReceive = capability.can_receive_prompts ? 1 : 0
@@ -1532,6 +1548,7 @@ export class Watcher {
         agent_desktop: true, ...capability,
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
         ...this.autoApproveField(r.auto_approve),
+        ...this.manualApprovalsField(r.manual_approvals),
       })
       // A sidecar that just became healthy must not leave prompts queued until an unrelated
       // presence or hook event. The worker itself re-checks the gate and health.
@@ -1895,6 +1912,25 @@ export class Watcher {
     return level === 'off' ? {} : { auto_approve: level }
   }
 
+  /// Who answers desktop approvals automation leaves alone. `app` is the default and omitted.
+  manualApprovalsField(value: unknown): { manual_approvals?: 'phone' } {
+    return manualApprovalsFromDb(value) === 'phone' ? { manual_approvals: 'phone' } : {}
+  }
+
+  manualApprovalsMode(session_id: string): ManualApprovalsMode {
+    const row = this.db.query('select manual_approvals from sessions where id = ?').get(session_id) as
+      { manual_approvals: number } | null
+    return manualApprovalsFromDb(row?.manual_approvals)
+  }
+
+  /// True for a session owned by a desktop app. Those apps draw their own permission UI, so a
+  /// phone card hides it — the opposite of a CLI, whose terminal prompt a card complements.
+  private desktopSession(session_id: string): boolean {
+    const row = this.db.query('select agent_desktop from sessions where id = ?').get(session_id) as
+      { agent_desktop: number } | null
+    return row?.agent_desktop === 1
+  }
+
   /// Automation answers only while the person is away from the keyboard; at Home the terminal
   /// keeps its own prompt even in `all` mode.
   private autoApproves(session_id: string, tool_name: unknown): boolean {
@@ -1914,21 +1950,28 @@ export class Watcher {
     const session_id = m.session_id
     if (!session_id || !from || !this.pairedPhone(from)) return
     const level = parseAutoApproveLevel(m.body?.level)
+    // The same control carries who answers manual desktop approvals, so a phone that only
+    // changes that does not have to resend the level (and an older phone can keep sending
+    // just the level without touching this choice).
+    const manual = m.body?.manual === undefined ? null : parseManualApprovalsMode(m.body?.manual)
     // The phone's control waiter is keyed by the request ref in the body, not the row id.
     const ref = typeof m.body?.ref === 'string' && m.body.ref.length <= 64 ? m.body.ref : m.id
     const row = this.db.query('select ended from sessions where id = ?').get(session_id) as
       { ended: number } | null
     const reply = (ok: boolean, error?: string) => this.emit('auto_approve_result', session_id, {
-      ref, ok, level: this.autoApproveLevel(session_id), ...(error ? { error } : {}),
+      ref, ok, level: this.autoApproveLevel(session_id),
+      manual: this.manualApprovalsMode(session_id), ...(error ? { error } : {}),
     }, false, [from])
-    if (!level) return reply(false, 'invalid level')
+    if (m.body?.manual !== undefined && !manual) return reply(false, 'invalid manual approvals')
+    if (!level && !manual) return reply(false, 'invalid level')
     const expires = typeof m.body?.expires_at === 'number' ? m.body.expires_at : null
     if (expires !== null && (!Number.isFinite(expires) || expires <= Date.now())) {
       return reply(false, 'expired')
     }
     if (!row) return reply(false, 'unknown session')
     if (row.ended) return reply(false, 'session ended')
-    this.db.run('update sessions set auto_approve = ? where id = ?', [autoApproveToDb(level), session_id])
+    if (level) this.db.run('update sessions set auto_approve = ? where id = ?', [autoApproveToDb(level), session_id])
+    if (manual) this.db.run('update sessions set manual_approvals = ? where id = ?', [manualApprovalsToDb(manual), session_id])
     reply(true)
     this.reannounce(session_id)
   }
@@ -1936,10 +1979,10 @@ export class Watcher {
   /// Re-sends the full `session_start` body after a state change with no hook of its own, so
   /// every paired phone reconciles the level it shows.
   private reannounce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, composer, announced, last_turn_id, auto_approve from sessions where id = ?')
+    const row = this.db.query('select cwd, agent, agent_desktop, composer, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
       .get(session_id) as {
         cwd: string | null; agent: string | null; agent_desktop: number; composer: string | null
-        announced: number; last_turn_id: string | null; auto_approve: number
+        announced: number; last_turn_id: string | null; auto_approve: number; manual_approvals: number
       } | null
     if (!row || row.announced !== 1) return
     this.emit('session_start', session_id, {
@@ -1948,6 +1991,7 @@ export class Watcher {
       ...this.capabilityBody(row.agent, row.agent_desktop === 1, row.composer),
       ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
       ...this.autoApproveField(row.auto_approve),
+      ...this.manualApprovalsField(row.manual_approvals),
     })
   }
 
@@ -1957,6 +2001,12 @@ export class Watcher {
     if (!this.away) return Promise.resolve(null) // home: normal terminal prompt
     // Automation answers inline, so no card is emitted and no phone is notified.
     if (this.autoApproves(req.session_id, req.tool_name)) return Promise.resolve({ behavior: 'allow' })
+    // A desktop app draws its own Allow/Deny UI, and its hook blocks that UI until Perch
+    // answers. Unless the chat opted into phone-owned manual approvals, leave the request to
+    // the app so its own prompt and permission policy answer.
+    if (this.desktopSession(req.session_id) && this.manualApprovalsMode(req.session_id) !== 'phone') {
+      return Promise.resolve(null)
+    }
     const request_id = randomUUID()
     const started = Date.now()
     this.emit('needs_attention', req.session_id, { request_id, tool_name: req.tool_name, tool_input: req.tool_input })
@@ -2003,6 +2053,12 @@ export class Watcher {
       }
       // Automation must not revive a session from a late re-poll; the manual card does own a turn.
       if (!auto) this.setActive(req.session_id, true)
+      return { request_id: id, defer: true }
+    }
+    // A desktop app owns manual approvals by default: its hook blocks the app's own prompt
+    // while it waits, so a phone card here would hide the only local answer and override the
+    // app's permission policy. Automation above still answers inline when the chat allows it.
+    if (this.desktopSession(req.session_id) && this.manualApprovalsMode(req.session_id) !== 'phone' && !auto) {
       return { request_id: id, defer: true }
     }
     // A hook-owned approval can be answered immediately. Only a brand-new request qualifies: an

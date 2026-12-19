@@ -203,7 +203,7 @@ test('only a paired phone may set the level; the result goes only to it', () => 
   w.receive(msg('set_auto_approve', { level: 'safe', ref: 'control-ref' }, 's1', 'paired'), PHONE)
   expect(w.autoApproveLevel('s1')).toBe('safe')
   const result = out(w).find((m) => m.type === 'auto_approve_result')
-  expect(result.body).toEqual({ ref: 'control-ref', ok: true, level: 'safe' })
+  expect(result.body).toEqual({ ref: 'control-ref', ok: true, level: 'safe', manual: 'app' })
   expect(result.to).toEqual([PHONE])
   // Every phone is told the new level through a full session_start.
   const announced = out(w).filter((m) => m.type === 'session_start').at(-1)
@@ -215,7 +215,7 @@ test('only a paired phone may set the level; the result goes only to it', () => 
   w.receive(msg('set_auto_approve', { level: 'off' }, 's1', 'relay'), RELAY)
   expect(w.autoApproveLevel('s1')).toBe('off')
   expect(out(w).filter((m) => m.type === 'auto_approve_result').at(-1).body).toEqual({
-    ref: 'relay', ok: true, level: 'off',
+    ref: 'relay', ok: true, level: 'off', manual: 'app',
   })
 })
 
@@ -319,6 +319,65 @@ test('automation falls back to a phone card when the prompt never appears', asyn
   expect(row.decision).toBeNull()
 })
 
+test('desktop apps answer their own manual approvals unless the chat opts into the phone', async () => {
+  const { w } = setup()
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  // Away and no automation: the app's hook gets no verdict so its own prompt and policy answer.
+  expect(await w.startPermission({ session_id: 'desk', tool_name: 'Bash', tool_input: {} }))
+    .toMatchObject({ defer: true })
+  expect(cards(w)).toHaveLength(0)
+  expect(w.db.query('select 1 from pending_perms where session_id = ?').get('desk')).toBeNull()
+
+  // Opting the chat into phone-owned manual approvals gates the next request to the phone.
+  w.receive(msg('set_auto_approve', { manual: 'phone' }, 'desk', 'set-desk'), PHONE)
+  const waiting = w.startPermission({ session_id: 'desk', tool_name: 'Bash', tool_input: {} })
+  expect(await waitFor(() => cards(w).some((m) => m.session_id === 'desk'))).toBe(true)
+  const card = cards(w).find((m) => m.session_id === 'desk')
+  w.receive(msg('decision', { request_id: card.body.request_id, behavior: 'deny' }, 'desk'))
+  expect(await waiting).toMatchObject({ decision: { behavior: 'deny' } })
+})
+
+test('at Home a desktop app keeps its prompt even when the phone owns manual approvals', async () => {
+  const { w } = setup({ away: false })
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.receive(msg('set_auto_approve', { manual: 'phone' }, 'desk', 'set-desk'), PHONE)
+  expect(await w.startPermission({ session_id: 'desk', tool_name: 'Bash', tool_input: {} }))
+    .toEqual({ request_id: null })
+  expect(cards(w)).toHaveLength(0)
+})
+
+test('automation still answers a desktop request when the app owns manual approvals', async () => {
+  const { w } = setup()
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.receive(msg('set_auto_approve', { level: 'all' }, 'desk', 'set-desk'), PHONE)
+  expect(await w.startPermission({ session_id: 'desk', tool_name: 'Bash', tool_input: {} }))
+    .toMatchObject({ decision: { behavior: 'allow' } })
+  expect(cards(w)).toHaveLength(0)
+})
+
+test('the manual-approval owner rides the automation control', () => {
+  const { w } = setup()
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.announce('desk')
+  w.receive(msg('set_auto_approve', { manual: 'phone', ref: 'manual-ref' }, 'desk', 'set-manual'), PHONE)
+  const result = out(w).filter((m) => m.type === 'auto_approve_result').at(-1)
+  expect(result.body).toEqual({ ref: 'manual-ref', ok: true, level: 'off', manual: 'phone' })
+  expect(w.manualApprovalsMode('desk')).toBe('phone')
+  // Every session_start reflects the owner, so another phone reconciles its toggle.
+  expect(out(w).filter((m) => m.type === 'session_start').at(-1).body.manual_approvals).toBe('phone')
+
+  // An unknown owner is refused and the stored choice is kept.
+  w.receive(msg('set_auto_approve', { manual: 'everything' }, 'desk', 'bad-manual'), PHONE)
+  expect(out(w).filter((m) => m.type === 'auto_approve_result').at(-1).body)
+    .toMatchObject({ ok: false, error: 'invalid manual approvals' })
+  expect(w.manualApprovalsMode('desk')).toBe('phone')
+
+  // A level-only change from an older phone leaves the owner alone.
+  w.receive(msg('set_auto_approve', { level: 'safe' }, 'desk', 'level-only'), PHONE)
+  expect(w.autoApproveLevel('desk')).toBe('safe')
+  expect(w.manualApprovalsMode('desk')).toBe('phone')
+})
+
 test('approval automation is advertised for CLI hooks and the ChatGPT app only', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.machine = 'm'
@@ -344,4 +403,10 @@ test('approval automation is advertised for CLI hooks and the ChatGPT app only',
   expect(supported.cli).toBe(true)
   expect(supported.desk).toBe(true)
   expect(supported.ag).toBe(false)
+  // Both desktop apps hook their approvals, so both offer the manual-approval owner. A CLI
+  // prompt already stays visible and is relayed, so the choice is meaningless there.
+  const manual = Object.fromEntries(starts.map((m) => [m.session_id, m.body.manual_approvals_supported]))
+  expect(manual.cli).toBe(false)
+  expect(manual.desk).toBe(true)
+  expect(manual.ag).toBe(true)
 })
