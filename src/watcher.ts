@@ -50,6 +50,10 @@ import { VERSION, PROTOCOL } from './version'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
 export const SOCK = `${HOME}/watcher.sock`
+// The main executable of each supported desktop app. Hooks run from short-lived runtimes (the
+// app's bundled Codex CLI, IDE helpers), so the anchor walk and the end check prefer the app's
+// own process over the first ancestor that happens to be alive now.
+export const DESKTOP_APP_EXECUTABLES = ['ChatGPT', 'Codex', 'Antigravity']
 
 export type Msg = {
   id: string; type: string; session_id?: string | null; body: any; ts: string; notify?: boolean
@@ -1613,11 +1617,52 @@ export class Watcher {
     return out.status === 0 && out.stdout.trim() === started.trim()
   }
 
+  /// The executable behind a live anchor, or null when the process is gone. Tests stub this.
+  anchorApp = (pid: number): string | null => {
+    const out = spawnSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8' })
+    const path = out.status === 0 ? out.stdout.trim() : ''
+    return path || null
+  }
+
+  /// Whether the anchor is a supported desktop app's own process — not a helper, terminal or
+  /// short-lived hook runtime. Only that proves the app can still resume the conversation.
+  private desktopAppAnchor(pid: number | null, started: string | null): boolean {
+    if (!pid || !started || !this.anchorAlive(pid, started)) return false
+    const path = this.anchorApp(pid)
+    return !!path && DESKTOP_APP_EXECUTABLES.some((app) => path.endsWith(`/${app}.app/Contents/MacOS/${app}`))
+  }
+
   // SessionEnd hook. Only the terminal that owns the session may end it: a hook from another
-  // launcher (or with no launcher) could otherwise stop deliveries to a live session.
-  endFromHook({ session_id, reason, keys }: { session_id: string; reason?: string; keys: string | null }) {
-    const row = this.db.query('select keys from sessions where id = ?').get(session_id) as { keys: string | null } | null
+  // launcher (or with no launcher) could otherwise stop deliveries to a live session. A desktop
+  // app's SessionEnd is advisory: an idle thread eviction ends the runtime while the app is open
+  // and the conversation can be resumed. Ignore it while the anchor is a live supported app; the
+  // reconcile loop ends the session when that process quits.
+  endFromHook({ session_id, reason, keys, anchor }: {
+    session_id: string; reason?: string; keys: string | null
+    anchor?: { pid: number; started: string } | null
+  }) {
+    const row = this.db.query('select keys, agent_desktop, anchor_pid, anchor_started from sessions where id = ?')
+      .get(session_id) as {
+        keys: string | null; agent_desktop: number
+        anchor_pid: number | null; anchor_started: string | null
+      } | null
     if (row && row.keys !== keys) return false
+    if (row && row.agent_desktop === 1) {
+      // The end hook's own anchor is the freshest way to find the app, and it heals a row whose
+      // anchor was captured from a short-lived runtime.
+      if (anchor && this.desktopAppAnchor(anchor.pid, anchor.started)) {
+        this.db.run(
+          'update sessions set anchor_pid = ?, anchor_started = ?, anchor_missing_since = null where id = ?',
+          [anchor.pid, anchor.started, session_id],
+        )
+        console.error(new Date().toISOString(), `desktop session end ignored (${reason ?? 'other'}); ${session_id} app still running`)
+        return false
+      }
+      if (this.desktopAppAnchor(row.anchor_pid, row.anchor_started)) {
+        console.error(new Date().toISOString(), `desktop session end ignored (${reason ?? 'other'}); ${session_id} app still running`)
+        return false
+      }
+    }
     this.end(session_id, reason ?? 'other')
     return true
   }
@@ -1704,14 +1749,25 @@ export class Watcher {
 
   /// A hook proves the session is alive. Conversations resumed inside an agent's own UI never fire
   /// SessionStart (agy's -c / picker), so revive an ended row on its first prompt or tool hook.
-  ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop }: {
+  /// A desktop app may also have relaunched since the anchor was captured; a trusted app anchor
+  /// from this hook replaces the stale one so reconcile does not end a live conversation.
+  ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop, anchor }: {
     session_id: string; cwd?: string; keys?: string | null; transcript?: string | null
-    agent?: string; agent_desktop?: boolean
+    agent?: string; agent_desktop?: boolean; anchor?: { pid: number; started: string } | null
   }) {
-    const row = this.db.query('select ended from sessions where id = ?').get(session_id) as { ended: number } | null
-    if (row && row.ended === 0) return
+    const row = this.db.query('select ended, agent_desktop from sessions where id = ?').get(session_id) as
+      { ended: number; agent_desktop: number } | null
+    if (row) {
+      if (row.agent_desktop === 1 && anchor && this.desktopAppAnchor(anchor.pid, anchor.started)) {
+        this.db.run(
+          'update sessions set anchor_pid = ?, anchor_started = ?, anchor_missing_since = null where id = ?',
+          [anchor.pid, anchor.started, session_id],
+        )
+      }
+      if (row.ended === 0) return
+    }
     this.sessionStart({
-      session_id, cwd: cwd ?? '', keys: keys ?? null, transcript: transcript ?? null, agent, agent_desktop,
+      session_id, cwd: cwd ?? '', keys: keys ?? null, transcript: transcript ?? null, agent, agent_desktop, anchor,
     })
   }
 
@@ -1758,9 +1814,10 @@ export class Watcher {
   }
 
   // A prompt submitted in the terminal (UserPromptSubmit hook).
-  userPrompt({ session_id, cwd, text, keys, transcript, agent, agent_desktop }: {
+  userPrompt({ session_id, cwd, text, keys, transcript, agent, agent_desktop, anchor }: {
     session_id: string; cwd: string; text: string; keys?: string | null; transcript?: string | null
     agent?: string; agent_desktop?: boolean; turn_id?: string
+    anchor?: { pid: number; started: string } | null
   }) {
     if (isAppGeneratedPrompt(text)) {
       // The app's own model request — never a session, a bubble, or a turn. Remember it so its
@@ -1774,7 +1831,7 @@ export class Watcher {
     // must not be shown or answered after this point.
     this.db.run('update sessions set last_turn_id = null where id = ?', [session_id])
     this.cancelPredictionsForSession(session_id, 'A new turn started.')
-    this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop })
+    this.ensureLive({ session_id, cwd, keys, transcript, agent, agent_desktop, anchor })
     this.announce(session_id)
     this.claim(session_id, keys ?? null)
     this.setActive(session_id, true) // a submitted prompt starts a turn

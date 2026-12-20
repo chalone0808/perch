@@ -507,6 +507,86 @@ test('desktop sessions appear in snapshots and honor an explicit end', async () 
   expect(out(w).map((m) => m.type)).toContain('session_end')
 })
 
+test('an idle desktop SessionEnd is ignored while the app process is alive', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({
+    session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true,
+    anchor: { pid: 4242, started: 'start' },
+  })
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'codex', agent_desktop: true })
+  w.anchorAlive = () => true
+  w.anchorApp = () => '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
+  // The app evicted the idle thread's runtime, but it can still resume the conversation.
+  expect(w.endFromHook({ session_id: 'desk', reason: 'other', keys: null })).toBe(false)
+  expect(out(w).map((m) => m.type)).not.toContain('session_end')
+  expect((w.db.query('select ended from sessions where id = ?').get('desk') as { ended: number }).ended).toBe(0)
+})
+
+test('a desktop end hook anchors a row that never captured one', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({ session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })
+  w.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'codex', agent_desktop: true })
+  w.anchorAlive = () => true
+  w.anchorApp = () => '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
+  expect(w.endFromHook({
+    session_id: 'desk', reason: 'other', keys: null,
+    anchor: { pid: 4242, started: 'Sun Dec 20 01:00:00 2026' },
+  })).toBe(false)
+  const row = w.db.query('select ended, anchor_pid from sessions where id = ?').get('desk') as
+    { ended: number; anchor_pid: number | null }
+  expect(row.ended).toBe(0)
+  expect(row.anchor_pid).toBe(4242)
+  expect(out(w).map((m) => m.type)).not.toContain('session_end')
+})
+
+test('a desktop SessionEnd still ends when the anchor is not the app or is gone', () => {
+  const elsewhere = new Watcher(':memory:', { home: HOME })
+  elsewhere.sessionStart({
+    session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true,
+    anchor: { pid: 7, started: 'start' },
+  })
+  elsewhere.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'codex', agent_desktop: true })
+  // A keyless CLI run's anchor is its own process or terminal, never the desktop app.
+  elsewhere.anchorAlive = () => true
+  elsewhere.anchorApp = () => '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal'
+  expect(elsewhere.endFromHook({ session_id: 'desk', reason: 'other', keys: null })).toBe(true)
+  expect(out(elsewhere).map((m) => m.type)).toContain('session_end')
+
+  const quit = new Watcher(':memory:', { home: HOME })
+  quit.sessionStart({
+    session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true,
+    anchor: { pid: 7, started: 'start' },
+  })
+  quit.userPrompt({ session_id: 'desk', cwd: '/x', text: 'hello', keys: null, agent: 'codex', agent_desktop: true })
+  // The app quit: its process is gone even though the stored executable was the app.
+  quit.anchorAlive = () => false
+  quit.anchorApp = () => '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
+  expect(quit.endFromHook({ session_id: 'desk', reason: 'other', keys: null })).toBe(true)
+  expect(out(quit).map((m) => m.type)).toContain('session_end')
+})
+
+test('a desktop prompt refreshes a stale app anchor and revives an ended chat', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.sessionStart({
+    session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true,
+    anchor: { pid: 1, started: 'old' },
+  })
+  w.announce('desk')
+  w.anchorAlive = (pid, started) => pid === 4242 && started === 'new'
+  w.anchorApp = () => '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
+  // The app relaunched without SessionStart; the prompt hook carries the current app process.
+  w.end('desk', 'app_gone')
+  w.userPrompt({
+    session_id: 'desk', cwd: '/x', text: 'continue', keys: null, agent: 'codex', agent_desktop: true,
+    anchor: { pid: 4242, started: 'new' },
+  })
+  const row = w.db.query('select ended, anchor_pid, anchor_started from sessions where id = ?').get('desk') as
+    { ended: number; anchor_pid: number | null; anchor_started: string | null }
+  expect(row.ended).toBe(0)
+  expect(row.anchor_pid).toBe(4242)
+  expect(row.anchor_started).toBe('new')
+})
+
 test('an app-generated suggestion request never creates or announces a session', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.sessionStart({ session_id: 'sug', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true })

@@ -4,7 +4,7 @@
 import { existsSync, openSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { basename } from 'node:path'
-import { HOME, SOCK } from './watcher'
+import { DESKTOP_APP_EXECUTABLES, HOME, SOCK } from './watcher'
 import { resolveHookAdapter } from './adapters'
 
 function parseArgs(argv: string[]): { adapterName?: string; event?: string } {
@@ -105,20 +105,25 @@ async function requestPermission(req: {
 function processAnchor(): { pid: number; started: string } | null {
   const skip = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'bun', 'node', 'perch', 'hook.ts'])
   let pid = process.ppid
-  for (let depth = 0; depth < 5 && pid > 1; depth++) {
+  let fallback: { pid: number; started: string } | null = null
+  for (let depth = 0; depth < 8 && pid > 1; depth++) {
     const ppid = spawnSync('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' })
-    if (ppid.status !== 0) return null
+    if (ppid.status !== 0) return fallback
     const started = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
     const comm = spawnSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8' })
-    if (started.status !== 0 || comm.status !== 0) return null
-    const name = basename(comm.stdout.trim())
+    if (started.status !== 0 || comm.status !== 0) return fallback
+    const path = comm.stdout.trim()
+    const name = basename(path)
     const lstart = started.stdout.trim()
-    if (name && !skip.has(name)) return lstart ? { pid, started: lstart } : null
+    if (lstart && DESKTOP_APP_EXECUTABLES.some((app) => path.endsWith(`/${app}.app/Contents/MacOS/${app}`))) {
+      return { pid, started: lstart }
+    }
+    if (!fallback && name && !skip.has(name) && lstart) fallback = { pid, started: lstart }
     const parent = Number(ppid.stdout.trim())
-    if (!Number.isInteger(parent) || parent <= 1 || parent === pid) return null
+    if (!Number.isInteger(parent) || parent <= 1 || parent === pid) return fallback
     pid = parent
   }
-  return null
+  return fallback
 }
 
 async function ensureWatcher() {
@@ -175,6 +180,8 @@ try {
       await call('/hook/prompt', {
         session_id, cwd, text: payload.text ?? '', keys, transcript, turn_id: payload.turn_id,
         agent: payload.agent, agent_desktop: payload.agent_desktop,
+        // A desktop app may have relaunched since SessionStart; refresh a stale anchor.
+        ...(payload.agent_desktop ? { anchor: processAnchor() } : {}),
       })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
@@ -201,7 +208,12 @@ try {
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'end':
-      await call('/hook/end', { session_id, cwd, reason: payload.reason ?? 'other', keys })
+      // A desktop app's idle eviction ends the thread's runtime, not the conversation. Send the
+      // app anchor too so the watcher can tell a real quit from an eviction.
+      await call('/hook/end', {
+        session_id, cwd, reason: payload.reason ?? 'other', keys,
+        ...(payload.agent_desktop ? { anchor: processAnchor() } : {}),
+      })
       if (defaultOutput) console.log(JSON.stringify(defaultOutput))
       break
     case 'permission': {

@@ -18,7 +18,9 @@
 // 0.5.19 adds per-chat approval automation (`off`/`safe`/`all`), enforced while Away.
 // 0.5.21 adds the per-chat manual-approval owner for desktop apps: the app's own prompt stays
 // in charge by default, and a chat can opt into phone gating while Away.
-export const VERSION = '0.5.21'
+// 0.5.22 anchors desktop sessions on the app's own process and ignores the app's idle
+// SessionEnd, so evicting an idle thread no longer marks the chat ended on the phone.
+export const VERSION = '0.5.22'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
