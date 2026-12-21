@@ -838,6 +838,13 @@ export class Watcher {
     return !this.hasRelayConfig || !this.relayHandshake || this.relayProtocol >= 6
   }
 
+  /// Whether `session_context` can go to the relay. Protocol 10 acknowledges it; an older relay
+  /// drops the row without acknowledging, leaving it to retry forever and eventually filling the
+  /// outbox's upload window ahead of real replies. Directly paired phones still read the row.
+  private relayTakesContext(): boolean {
+    return !this.hasRelayConfig || !this.relayHandshake || this.relayProtocol >= 10
+  }
+
   /// Progress for a client update. The app keys by machine, so a CLI-driven update (which has no
   /// session) shows on the same card as a phone-driven one.
   emitUpdateProgress(phase: string, percent: number, session_id: string | null = null) {
@@ -991,7 +998,9 @@ export class Watcher {
     if (next.model && prev?.model && next.model !== prev.model && next.max === undefined) delete merged.max
     if (JSON.stringify(prev) === JSON.stringify(merged)) return
     this.db.run('update sessions set context = ? where id = ?', [JSON.stringify(merged), session_id])
-    this.emit('session_context', session_id, merged, false)
+    if (!this.hasRelayConfig && this.localPhones().length === 0) return
+    const m = this.message('session_context', session_id, merged, false)
+    this.storeMessage(m, !this.relayTakesContext())
   }
 
   /// The wire field for a session_start snapshot; omitted when no usage has been read yet.
@@ -3850,6 +3859,12 @@ export class Watcher {
         // An old relay drops this type without acknowledging it; retrying would spin the sync
         // loop forever. Direct phones still read the row from the outbox.
         if (m.type === 'update_progress' && !this.relayTakesProgress()) {
+          this.db.run('update outbox set relay_acked = 1 where seq = ?', [r.seq])
+          continue
+        }
+        // Older relays never acknowledge this type. Retire it here as well as at insert time, or
+        // rows queued before the handshake keep occupying the upload window and block replies.
+        if (m.type === 'session_context' && !this.relayTakesContext()) {
           this.db.run('update outbox set relay_acked = 1 where seq = ?', [r.seq])
           continue
         }

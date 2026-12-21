@@ -1169,6 +1169,39 @@ test('an old relay never receives update_progress checkpoints, while direct phon
   }
 })
 
+test('an old relay retires session_context rows instead of blocking later replies', async () => {
+  const { generateKeyPairSync } = await import('node:crypto')
+  const machine = new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
+  const w = new Watcher(':memory:', { home: HOME, env: {} })
+  w.set('phones', '[]')
+  const seen: any[] = []
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = await req.json()
+      seen.push(body)
+      // 0.4.9 has no session_context in its allowlist and never acknowledges it.
+      const acked = (body.outbox ?? []).filter((m: any) => m.type !== 'session_context').map((m: any) => m.id)
+      return Response.json({ acked, inbox: [], cursor: 0, phones: [], relay_protocol: 9 })
+    },
+  })
+  try {
+    // More context rows than one upload window, all queued before the protocol is known.
+    for (let i = 0; i < 105; i++) w.emit('session_context', 's1', { used: i })
+    w.emit('agent_reply', 's1', { text: 'hello' }, true)
+    void w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
+    // The handshake retires the unsupported rows; the reply behind them still reaches the relay.
+    expect(await waitFor(() => seen.some((b) => b.outbox?.some((m: any) => m.type === 'agent_reply')))).toBe(true)
+    expect(await waitFor(() =>
+      (w.db.query(
+        `select count(*) n from outbox where json_extract(json, '$.type') = 'session_context' and relay_acked = 0`,
+      ).get() as any)?.n === 0,
+    )).toBe(true)
+  } finally {
+    server.stop(true)
+  }
+})
+
 test('a protocol-6 relay acknowledges update_progress', async () => {
   const { generateKeyPairSync } = await import('node:crypto')
   const machine = new Keys(generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }) as any)
