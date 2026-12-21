@@ -333,7 +333,7 @@ test('desktop apps answer their own manual approvals unless the chat opts into t
   const waiting = w.startPermission({ session_id: 'desk', tool_name: 'Bash', tool_input: {} })
   expect(await waitFor(() => cards(w).some((m) => m.session_id === 'desk'))).toBe(true)
   const card = cards(w).find((m) => m.session_id === 'desk')
-  w.receive(msg('decision', { request_id: card.body.request_id, behavior: 'deny' }, 'desk'))
+  w.receive(msg('decision', { request_id: card.body.request_id, behavior: 'deny' }, 'desk'), PHONE)
   expect(await waiting).toMatchObject({ decision: { behavior: 'deny' } })
 })
 
@@ -409,4 +409,147 @@ test('approval automation is advertised for CLI hooks and the ChatGPT app only',
   expect(manual.cli).toBe(false)
   expect(manual.desk).toBe(true)
   expect(manual.ag).toBe(true)
+})
+
+const desktop = { session_id: 'desk', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true }
+const request = { session_id: 'desk', tool_name: 'Bash', tool_input: {}, request_id: 'desktop-request' }
+const choosePhone = (w: Watcher, phone: string) =>
+  w.receive(msg('set_auto_approve', { manual: 'phone' }, 'desk'), phone)
+const answer = (w: Watcher, phone: string | undefined, behavior: 'allow' | 'deny', id = request.request_id) =>
+  w.receive(msg('decision', { request_id: id, behavior }, 'desk'), phone)
+
+test('a recorded desktop denial survives a switch to the app before the next poll', async () => {
+  const { w } = setup()
+  w.sessionStart(desktop)
+  choosePhone(w, PHONE)
+  expect(await w.startPermission(request)).toMatchObject({ status: 'pending' })
+  answer(w, PHONE, 'deny')
+  w.receive(msg('set_auto_approve', { manual: 'app' }, 'desk'), PHONE)
+  answer(w, PHONE, 'allow') // stale second tap
+  expect(await w.startPermission(request)).toMatchObject({ decision: { behavior: 'deny' } })
+  expect(await w.startPermission({ ...request, request_id: 'new' })).toMatchObject({ defer: true })
+  w.receive(msg('presence', { away: false }))
+  expect(await w.startPermission(request)).toMatchObject({ decision: { behavior: 'deny' } })
+})
+
+test('desktop ownership targets live cards, snapshots and decisions across both transports', async () => {
+  const { w } = setup()
+  w.set('phones', JSON.stringify([{ name: 'relay phone', pubkey: OTHER }]))
+  w.sessionStart(desktop)
+  w.announce('desk')
+  choosePhone(w, PHONE)
+  w.sessionStart(desktop) // a resumed session retains ownership
+  const role = (phone: string) => out(w).filter(m =>
+    m.type === 'session_start' && m.session_id === 'desk' && m.to?.includes(phone),
+  ).at(-1)?.body.manual_approvals
+  expect(role(PHONE)).toBe('phone')
+  expect(role(OTHER)).toBe('other')
+  expect(await w.startPermission(request)).toMatchObject({ status: 'pending' })
+  expect(cards(w)[0].to).toEqual([PHONE])
+  w.snapshotTo(OTHER)
+  expect(cards(w)).toHaveLength(1)
+  expect(role(OTHER)).toBe('other')
+  w.snapshotTo(PHONE)
+  expect(cards(w)).toHaveLength(2)
+  expect(cards(w)[1]).toMatchObject({ to: [PHONE], snapshot: true })
+  choosePhone(w, OTHER)
+  expect(role(PHONE)).toBe('other')
+  expect(role(OTHER)).toBe('phone')
+  answer(w, OTHER, 'allow')
+  answer(w, undefined, 'allow')
+  expect(await w.startPermission(request)).toMatchObject({ status: 'pending' })
+  answer(w, PHONE, 'deny')
+  expect(await w.startPermission(request)).toMatchObject({ decision: { behavior: 'deny' } })
+  const next = w.startPermission({ ...request, request_id: 'next' })
+  expect(cards(w).at(-1).to).toEqual([OTHER])
+  answer(w, OTHER, 'allow', 'next')
+  expect(await next).toMatchObject({ decision: { behavior: 'allow' } })
+})
+
+test('legacy blocking desktop hooks use the selected phone and release on unpair', async () => {
+  const { w } = setup()
+  w.set('phones', JSON.stringify([{ name: 'relay phone', pubkey: OTHER }]))
+  w.sessionStart(desktop)
+  choosePhone(w, PHONE)
+  const blocking = w.permission(request)
+  const card = cards(w)[0]
+  expect(card.to).toEqual([PHONE])
+  w.snapshotTo(OTHER)
+  expect(cards(w)).toHaveLength(1)
+  answer(w, OTHER, 'allow', card.body.request_id)
+  expect(w.perms.has(card.body.request_id)).toBe(true)
+  const waiting = w.startPermission(request)
+  expect(w.revokeByPubkey(PHONE)).toBe(true)
+  expect(await blocking).toBeNull()
+  expect(await waiting).toMatchObject({ status: 'expired' })
+  expect(w.manualApprovalsMode('desk')).toBe('app')
+  expect(await w.startPermission({ ...request, request_id: 'new' })).toMatchObject({ defer: true })
+})
+
+test('upgrading a shared setting closes old cards, preserves denials and resets relay-only phones', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-approval-upgrade-'))
+  const path = join(dir, 'perch.db')
+  const w = new Watcher(path, { home: HOME })
+  w.permWaitMs = 5
+  w.set('phones', JSON.stringify([{ name: 'one', pubkey: PHONE }]))
+  w.receive(msg('presence', { away: true }))
+  w.sessionStart(desktop)
+  w.announce('desk')
+  choosePhone(w, PHONE)
+  await w.startPermission(request)
+  const decided = { ...request, request_id: 'decided' }
+  await w.startPermission(decided)
+  answer(w, PHONE, 'deny', 'decided')
+  // Recreate the old schema and its broadcast cards before restarting.
+  w.db.exec(`
+    alter table sessions add column manual_approvals integer not null default 0;
+    update sessions set manual_approvals = 1;
+    alter table sessions drop column manual_owner;
+    alter table pending_perms drop column owner;
+    update outbox set json = json_remove(json, '$.to');
+  `)
+  w.db.close()
+  const upgraded = new Watcher(path, { home: HOME, hasRelayConfig: true, machine: 'Mac' })
+  try {
+    upgraded.recoverPermissions()
+    expect(cards(upgraded)).toHaveLength(0)
+    const events = out(upgraded)
+    expect(events.filter(m => m.type === 'request_expired').map(m => m.body.request_id)).toEqual([request.request_id])
+    const start = events.filter(m => m.type === 'session_start').at(-1)
+    expect(start.body.machine).toBe('Mac')
+    expect(start.body.manual_approvals).toBeUndefined()
+    expect(await upgraded.startPermission(request)).toMatchObject({ status: 'expired' })
+    expect(await upgraded.startPermission(decided)).toMatchObject({ decision: { behavior: 'deny' } })
+    expect(await upgraded.startPermission({ ...request, request_id: 'new' })).toMatchObject({ defer: true })
+  } finally {
+    upgraded.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a pending approval preserves its original phone across restart and mode changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-approval-owner-'))
+  const path = join(dir, 'perch.db')
+  const w = new Watcher(path, { home: HOME })
+  w.permWaitMs = 5
+  w.set('phones', JSON.stringify([{ name: 'one', pubkey: PHONE }, { name: 'two', pubkey: OTHER }]))
+  w.receive(msg('presence', { away: true }))
+  w.sessionStart(desktop)
+  choosePhone(w, PHONE)
+  expect(await w.startPermission(request)).toMatchObject({ status: 'pending' })
+  choosePhone(w, OTHER)
+  w.db.close()
+  const restarted = new Watcher(path, { home: HOME })
+  try {
+    restarted.recoverPermissions()
+    expect(restarted.manualApprovalsMode('desk', OTHER)).toBe('phone')
+    restarted.snapshotTo(OTHER)
+    expect(cards(restarted)).toHaveLength(1)
+    answer(restarted, OTHER, 'allow')
+    answer(restarted, PHONE, 'deny')
+    expect(await restarted.startPermission(request)).toMatchObject({ decision: { behavior: 'deny' } })
+  } finally {
+    restarted.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

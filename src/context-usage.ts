@@ -99,6 +99,12 @@ function codexContext(path: string): SessionContext | null {
   let effort: string | undefined
   let max: number | undefined
   let used: number | undefined
+  const setModel = (value: unknown) => {
+    if (typeof value !== 'string' || !value || value === model) return
+    // A tail may start with usage from the previous turn before its first model record.
+    model = value
+    effort = max = used = undefined
+  }
   for (const line of textOf(path).split('\n')) {
     if (!line.includes('token_count') && !line.includes('turn_context') &&
         !line.includes('thread_settings_applied') && !line.includes('token_usage_record')) continue
@@ -106,7 +112,7 @@ function codexContext(path: string): SessionContext | null {
     try { d = JSON.parse(line) } catch { continue }
     const p = d?.payload ?? {}
     if (d?.type === 'turn_context') {
-      if (typeof p.model === 'string' && p.model) model = p.model
+      setModel(p.model)
       const e = typeof p.effort === 'string' ? p.effort
         : typeof p.reasoning_effort === 'string' ? p.reasoning_effort : undefined
       if (e) effort = e
@@ -114,7 +120,7 @@ function codexContext(path: string): SessionContext | null {
     }
     if (d?.type === 'thread_settings_applied') {
       const s = p.thread_settings ?? {}
-      if (typeof s.model === 'string' && s.model) model = s.model
+      setModel(s.model)
       const e = typeof s.reasoning_effort === 'string' ? s.reasoning_effort
         : typeof s.effort === 'string' ? s.effort : undefined
       if (e) effort = e

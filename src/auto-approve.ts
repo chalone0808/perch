@@ -28,15 +28,6 @@ export function parseManualApprovalsMode(value: unknown): ManualApprovalsMode | 
   return value === 'app' || value === 'phone' ? value : null
 }
 
-export function manualApprovalsToDb(mode: ManualApprovalsMode): number {
-  return mode === 'phone' ? 1 : 0
-}
-
-/// Anything unreadable stays `app`: the safe default never takes the app's own prompt away.
-export function manualApprovalsFromDb(value: unknown): ManualApprovalsMode {
-  return value === 1 ? 'phone' : 'app'
-}
-
 /// Tool names vary by agent (`read_file`, `ReadFile`, `read-file`), so compare the same way for
 /// every spelling: lower case with spaces, underscores and hyphens removed.
 export function normalizeToolName(tool: unknown): string {

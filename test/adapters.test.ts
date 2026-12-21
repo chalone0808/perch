@@ -633,7 +633,12 @@ describe('end-to-end hook.ts against Watcher', () => {
       expect(startMsg.body.manual_approvals_supported).toBe(true)
 
       // Opting the chat into phone-owned manual approvals gates the next tool to the phone.
-      env.w.db.run('update sessions set manual_approvals = 1 where id = ?', ['ag-desk-1'])
+      const phone = 'P'.repeat(43)
+      env.w.set('phones', JSON.stringify([{ name: 'Phone', pubkey: phone }]))
+      env.w.receive({
+        id: 'set-owner', ts: new Date().toISOString(), type: 'set_auto_approve',
+        session_id: 'ag-desk-1', body: { manual: 'phone' },
+      }, phone)
       const pGate = env.runHook(['--adapter', 'antigravity', 'tool'], tool, {})
       let reqId = ''
       for (let i = 0; i < 40 && !reqId; i++) {
@@ -648,7 +653,7 @@ describe('end-to-end hook.ts against Watcher', () => {
         type: 'decision',
         session_id: 'ag-desk-1',
         body: { request_id: reqId, behavior: 'allow' },
-      })
+      }, phone)
 
       expect(await pGate.exited).toBe(0)
       const stdout = await new Response(pGate.stdout).text()

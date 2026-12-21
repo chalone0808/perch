@@ -50,6 +50,30 @@ test('a response publishes session context and a model switch replaces the windo
   }
 })
 
+test('a Codex model switch clears usage and effort in both the rollout and persisted context', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const path = join(HOME, 'switch.jsonl')
+  const s = { session_id: 'switch', cwd: '/x', keys: null, agent: 'codex', transcript: path }
+  w.sessionStart(s)
+  const first = [
+    line({ type: 'turn_context', payload: { model: 'one', effort: 'high' } }),
+    line({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { total_tokens: 400 }, model_context_window: 1000 } } }),
+  ]
+  const latest = () => out(w).filter(m => m.type === 'session_context').at(-1)?.body
+  writeFileSync(path, first.join('\n') + '\n')
+  w.stop({ ...s, text: 'first' })
+  expect(latest()).toEqual({ model: 'one', effort: 'high', used: 400, max: 1000 })
+  writeFileSync(path, [...first,
+    line({ type: 'turn_context', payload: { model: 'two' } }),
+    line({ type: 'token_usage_record', payload: { usage: { total_tokens: 40 } } }),
+  ].join('\n') + '\n')
+  w.stop({ ...s, text: 'second' })
+  expect(latest()).toEqual({ model: 'two', used: 40 })
+  writeFileSync(path, line({ type: 'thread_settings_applied', payload: { thread_settings: { model: 'three' } } }) + '\n')
+  w.stop({ ...s, text: 'third' })
+  expect(latest()).toEqual({ model: 'three' })
+})
+
 test('a Claude model switch without a known window clears the old max', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perch-context-claude-'))
   try {

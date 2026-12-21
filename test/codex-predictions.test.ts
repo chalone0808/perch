@@ -245,19 +245,15 @@ test('a deliberate new request for the same turn is not suppressed by an old can
 
 test('requests for the same thread and turn coalesce', async () => {
   const transport = new FakeTransport()
-  transport.autoComplete = null
+  transport.autoComplete = { type: 'completed', text: 'once' }
   const { provider, dir } = makeProvider(transport)
   try {
     const a = provider.request({ sessionId: 'thread-1', sourceTurnId: 'turn-1', deadline: Date.now() + 500 })
     const b = provider.request({ sessionId: 'thread-1', sourceTurnId: 'turn-1', deadline: Date.now() + 500 })
     expect(b).toBe(a)
-    await tick()
-    expect(transport.predictionCalls().filter((c) => (c.params as any).threadId === 'thread-1')).toHaveLength(1)
-    transport.emit('thread/prediction/updated', {
-      threadId: 'thread-1', sourceTurnId: 'turn-1', result: { type: 'completed', text: 'once' },
-    })
     expect(await a).toMatchObject({ status: 'completed', text: 'once' })
     expect(await b).toMatchObject({ status: 'completed', text: 'once' })
+    expect(transport.predictionCalls().filter((c) => (c.params as any).threadId === 'thread-1')).toHaveLength(1)
   } finally {
     provider.close()
     rmSync(dir, { recursive: true, force: true })

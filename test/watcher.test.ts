@@ -602,6 +602,21 @@ test('an app-generated suggestion request never creates or announces a session',
   expect(out(w).map((m) => m.type)).not.toContain('session_end')
 })
 
+test('a resumed suggestion thread cannot announce itself through usage metadata', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const transcript = join(HOME, 'suggestion.jsonl')
+  const s = { session_id: 'generated', cwd: '/x', keys: null, agent: 'codex', agent_desktop: true, transcript }
+  writeFileSync(transcript, '')
+  w.sessionStart(s)
+  w.userPrompt({ ...s, text: SUGGESTION })
+  writeFileSync(transcript, JSON.stringify({ type: 'turn_context', payload: { model: 'example' } }) + '\n')
+  w.stop({ ...s, text: '{"suggestion":null}' })
+  w.sessionStart(s)
+  expect(out(w).filter(m => m.session_id === s.session_id)).toEqual([])
+  w.userPrompt({ ...s, text: 'real prompt' })
+  expect(out(w).find(m => m.type === 'session_start').body.context).toEqual({ model: 'example' })
+})
+
 // A stand-in for the Codex CLI's `queue` subcommand: answers the support probe and records calls.
 const fakeCodex = (dir: string, { fail = false } = {}) => {
   const bin = join(dir, 'codex')
@@ -1192,6 +1207,8 @@ test('an old relay retires session_context rows instead of blocking later replie
     void w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
     // The handshake retires the unsupported rows; the reply behind them still reaches the relay.
     expect(await waitFor(() => seen.some((b) => b.outbox?.some((m: any) => m.type === 'agent_reply')))).toBe(true)
+    const replyIndex = seen.findIndex(b => b.outbox?.some((m: any) => m.type === 'agent_reply'))
+    expect(seen.slice(0, replyIndex).every(b => b.wait === 0)).toBe(true)
     expect(await waitFor(() =>
       (w.db.query(
         `select count(*) n from outbox where json_extract(json, '$.type') = 'session_context' and relay_acked = 0`,
@@ -1903,6 +1920,8 @@ test('sync: encrypted both ways; unsealed or stranger messages are dropped', asy
   w.sync({ server: `http://localhost:${server.port}`, token: 't' }, machine)
   while (seen.length < 3) await Bun.sleep(5)
   server.stop(true)
+  // Sync requests can finish between the paste and the asynchronous Enter keystroke.
+  expect(await waitFor(() => sent.length >= 2)).toBe(true)
   expect(sent).toEqual([PASTE('from phone'), '\r'])
   expect(seen[0].outbox).toEqual([]) // no phone keys yet: nothing to seal for
   expect(seen[0].pubkey).toBe(machine.pub)
@@ -1967,6 +1986,7 @@ test('sync: phones that read e2e 2 get session and time sealed inside; the rest 
   server.stop(true)
   expect(seen[0].e2e).toBe(2) // the laptop reports what it reads
   expect(down).not.toHaveProperty('session_id')
+  expect(await waitFor(() => sent.length >= 2)).toBe(true)
   expect(sent).toEqual([PASTE('v2 prompt'), '\r']) // the session came out of the seal
   const reply = seen[1].outbox.find((x: Msg) => x.type === 'agent_reply')
   expect(reply).not.toHaveProperty('session_id')

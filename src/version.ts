@@ -22,7 +22,8 @@
 // SessionEnd, so evicting an idle thread no longer marks the chat ended on the phone.
 // 0.5.23 publishes per-session model/effort/context usage on `session_context`, refreshed from
 // each agent's own transcript or rollout after every response.
-export const VERSION = '0.5.23'
+// 0.5.24 ties each desktop approval to one paired phone and fixes context delivery.
+export const VERSION = '0.5.24'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
@@ -35,4 +36,5 @@ export const VERSION = '0.5.23'
 // field on the existing approval control, so the phone can choose who answers desktop apps.
 // 13 adds `session_context` and the `context` snapshot field, so a phone only shows usage from a
 // laptop that refreshes it after every response.
-export const PROTOCOL = 13
+// 14 scopes manual approvals to the requesting phone. Other phones see 'other'.
+export const PROTOCOL = 14
