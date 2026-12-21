@@ -23,7 +23,7 @@
 // 0.5.23 publishes per-session model/effort/context usage on `session_context`, refreshed from
 // each agent's own transcript or rollout after every response.
 // 0.5.24 ties each desktop approval to one paired phone and fixes context delivery.
-export const VERSION = '0.5.24'
+export const VERSION = '0.5.25'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.

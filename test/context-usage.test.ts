@@ -26,17 +26,25 @@ test('Claude takes the last main-thread assistant usage and the [1m] window', ()
     }),
   ].join('\n') + '\n')
   expect(contextFromTranscript(path, 'claude')).toEqual({
-    model: 'deepseek-v4-1-flash-261017', effort: 'high', max: 1_000_000, used: 380_961,
+    model: 'deepseek-v4-1-flash-261017[1m]', effort: 'high', max: 1_000_000, used: 380_961,
   })
 })
 
-test('Claude leaves the window unknown without a [1m] hint and ignores a model switch back', () => {
+test('Claude knows the 1M window for the Claude 5 family and 200K for older models', () => {
   const path = join(dir, 'claude-plain.jsonl')
-  writeFileSync(path, line({
-    type: 'assistant', isSidechain: false, requestedModel: 'claude-opus-5-5',
-    message: { model: 'claude-opus-5-5', usage: { input_tokens: 1200, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 90 } },
-  }) + '\n')
-  expect(contextFromTranscript(path, 'claude')).toEqual({ model: 'claude-opus-5-5', used: 1200 })
+  writeFileSync(path, [
+    line({
+      type: 'assistant', isSidechain: false, requestedModel: 'claude-opus-5-5',
+      message: { model: 'claude-opus-5-5', usage: { input_tokens: 1200, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 90 } },
+    }),
+    line({
+      type: 'assistant', isSidechain: false, requestedModel: 'claude-haiku-4-5',
+      message: { model: 'claude-haiku-4-5', usage: { input_tokens: 40, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 9 } },
+    }),
+  ].join('\n') + '\n')
+  expect(contextFromTranscript(path, 'claude')).toEqual({
+    model: 'claude-haiku-4-5', max: 200_000, used: 40,
+  })
 })
 
 test('Codex reads the last turn context and token count', () => {

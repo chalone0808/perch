@@ -66,6 +66,17 @@ const effortFromModel = (model: string): string | undefined => {
   return m ? m[1]!.toLowerCase() : undefined
 }
 
+/// Context windows for Claude models Claude Code serves. The Claude 5 family defaults to a 1M
+/// window; Haiku 4.5 and older models stay at 200K. Proxied or unknown names remain unknown.
+function claudeWindow(model: string | undefined): number | undefined {
+  if (!model) return undefined
+  const m = model.toLowerCase().replace(/\[1m\]$/, '')
+  if (/^claude-(fable|mythos|opus|sonnet|haiku)-5(?:$|-)/.test(m)) return 1_000_000
+  if (/^claude-opus-4-(6|7|8)(?:$|-)/.test(m) || /^claude-sonnet-4-6(?:$|-)/.test(m)) return 1_000_000
+  if (/^claude-(opus|sonnet|haiku)-(3|4)(?:$|-)/.test(m)) return 200_000
+  return undefined
+}
+
 /// Claude Code: the last main-thread assistant record carries usage, the in-effect model and the
 /// effort. `used` is Claude's own context formula: input + cache creation + cache read; output is
 /// excluded (it becomes input on the next request). `[1m]` is the only local window hint; other
@@ -80,12 +91,17 @@ function claudeContext(path: string): SessionContext | null {
     const usage = d.message?.usage
     if (!usage) continue
     const requested = typeof d.requestedModel === 'string' ? d.requestedModel : undefined
-    const model = typeof d.message?.model === 'string' ? d.message.model : requested
+    const served = typeof d.message?.model === 'string' ? d.message.model : undefined
+    // Keep the requested name: it carries the [1m] variant that the served name drops, so a
+    // switch between the two is visible and the window is not carried over.
+    const model = requested ?? served
     const used = (num(usage.input_tokens) ?? 0) + (num(usage.cache_creation_input_tokens) ?? 0) +
       (num(usage.cache_read_input_tokens) ?? 0)
     const ctx: SessionContext = compact({ model, used })
     if (typeof d.effort === 'string' && d.effort) ctx.effort = d.effort
-    if (requested?.endsWith('[1m]')) ctx.max = 1_000_000
+    const window = claudeWindow(model) ?? claudeWindow(served)
+    if (window !== undefined) ctx.max = window
+    if (requested?.toLowerCase().endsWith('[1m]')) ctx.max = 1_000_000
     out = ctx
   }
   return out

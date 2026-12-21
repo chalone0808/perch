@@ -90,10 +90,10 @@ test('a Claude model switch without a known window clears the old max', async ()
     await w.stop({ session_id: 'cl', cwd: '/x', text: 'done', keys: '/tmp/k.sock', transcript: path })
     expect(out(w).filter((m) => m.type === 'session_context').at(-1)?.body).toMatchObject({ max: 1_000_000, used: 5000 })
 
-    writeFileSync(path, assistant('claude-opus-5-5', 'claude-opus-5-5', 7000) + '\n')
+    writeFileSync(path, assistant('proxy-model-x', 'proxy-model-x', 7000) + '\n')
     await w.stop({ session_id: 'cl', cwd: '/x', text: 'done again', keys: '/tmp/k.sock', transcript: path })
     const switched = out(w).filter((m) => m.type === 'session_context').at(-1)
-    expect(switched?.body).toMatchObject({ model: 'claude-opus-5-5', used: 7000 })
+    expect(switched?.body).toMatchObject({ model: 'proxy-model-x', used: 7000 })
     expect(switched?.body).not.toHaveProperty('max')
   } finally {
     rmSync(dir, { recursive: true, force: true })
