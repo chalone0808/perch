@@ -47,6 +47,7 @@ import {
   type AutoApproveLevel, type ManualApprovalsMode,
 } from './auto-approve'
 import { VERSION, PROTOCOL } from './version'
+import { contextFromTranscript, type SessionContext } from './context-usage'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
 export const SOCK = `${HOME}/watcher.sock`
@@ -698,7 +699,7 @@ export class Watcher {
         seq integer primary key autoincrement, session_id text not null, text text not null,
         phone_msg_id text, created integer not null, consumed integer not null default 0);
       create index if not exists desktop_echoes_session on desktop_echoes(session_id, consumed);
-      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text, auto_approve integer not null default 0, manual_approvals integer not null default 0);
+      create table if not exists sessions (id text primary key, cwd text, keys text, composer text, updated text, agent text, agent_desktop integer not null default 0, ended integer not null default 0, anchor_pid integer, anchor_started text, anchor_missing_since text, phone_owned integer not null default 0, announced integer not null default 1, can_receive integer, last_turn_id text, auto_approve integer not null default 0, manual_approvals integer not null default 0, context text);
       create table if not exists draft_receipts (
         phone text not null, session text not null, request_id text not null,
         status text not null, created integer not null,
@@ -758,6 +759,9 @@ export class Watcher {
     // Manual desktop approvals: 0 lets the app answer with its own prompt and policy, 1 gates
     // them to the phone while Away. Persisted so a restart keeps the chat's choice.
     if (!sessionCols.has('manual_approvals')) this.db.run('alter table sessions add column manual_approvals integer not null default 0')
+    // Latest model/effort/context usage as JSON, so a newly paired phone can show the current
+    // values in its snapshot before the next response refreshes them.
+    if (!sessionCols.has('context')) this.db.run('alter table sessions add column context text')
 
     const permCols = new Set(
       (this.db.query('pragma table_info(pending_perms)').all() as { name: string }[]).map((c) => c.name),
@@ -878,8 +882,8 @@ export class Watcher {
   /// replayed; it arrives through iCloud sync or an export.
   snapshotTo(phone: string) {
     const to = [phone]
-    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id, auto_approve, manual_approvals from sessions where ended = 0 and announced = 1 order by updated desc`)
-      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
+    const live = this.db.query(`select id, cwd, agent, agent_desktop, composer, last_turn_id, auto_approve, manual_approvals, context from sessions where ended = 0 and announced = 1 order by updated desc`)
+      .all() as { id: string; cwd: string; agent: string | null; agent_desktop: number; composer: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number; context: string | null }[]
     for (const s of live) {
       this.emit('session_start', s.id, {
         cwd: s.cwd,
@@ -890,6 +894,7 @@ export class Watcher {
         ...(s.last_turn_id ? { last_turn_id: s.last_turn_id } : {}),
         ...this.autoApproveField(s.auto_approve),
         ...this.manualApprovalsField(s.manual_approvals),
+        ...this.contextField(s.context),
       }, false, to, true)
       this.refreshCommands(s.id, s.cwd, true, to, true)
     }
@@ -930,6 +935,7 @@ export class Watcher {
       this.emit('agent_reply', session_id, { text, partial: true }, this.away, undefined, false, true)
     }
     if (final && !seen) { r.sent.push(final); if (r.sent.length > 10) r.sent.shift() }
+    this.refreshContext(session_id, path)
   }
 
   /// Advance the transcript read position past output that must not surface (the answer to one of
@@ -955,6 +961,7 @@ export class Watcher {
     }
     const { texts, offset } = readTexts(path, r.offset)
     r.offset = offset
+    this.refreshContext(session_id, path)
     const fresh: string[] = []
     for (const text of texts) {
       const i = r.sent.indexOf(text)
@@ -966,6 +973,34 @@ export class Watcher {
       this.emit('agent_reply', session_id, { text, partial: i < fresh.length - 1 }, this.away)
     })
     return true
+  }
+
+  /// Reads the agent's own local file after a response and publishes model/effort/context usage
+  /// when it changed. The phone only needs the latest value; stale values are worse than none.
+  private refreshContext(session_id: string, path?: string | null) {
+    if (!path) return
+    const row = this.db.query('select agent, context from sessions where id = ?').get(session_id) as
+      { agent: string | null; context: string | null } | null
+    if (!row) return
+    const next = contextFromTranscript(path, row.agent)
+    if (!next || !Object.keys(next).length) return
+    let prev: SessionContext | null = null
+    try { prev = row.context ? JSON.parse(row.context) : null } catch { prev = null }
+    const merged: SessionContext = { ...(prev ?? {}), ...next }
+    // A new model invalidates the old window unless this parse reported one for the new model.
+    if (next.model && prev?.model && next.model !== prev.model && next.max === undefined) delete merged.max
+    if (JSON.stringify(prev) === JSON.stringify(merged)) return
+    this.db.run('update sessions set context = ? where id = ?', [JSON.stringify(merged), session_id])
+    this.emit('session_context', session_id, merged, false)
+  }
+
+  /// The wire field for a session_start snapshot; omitted when no usage has been read yet.
+  contextField(value: unknown): { context?: SessionContext } {
+    if (typeof value !== 'string' || !value) return {}
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { context: parsed } : {}
+    } catch { return {} }
   }
 
   private clearLatePoll(session_id: string) {
@@ -1013,8 +1048,8 @@ export class Watcher {
     } else {
       this.texts(session_id, transcript)
     }
-    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
-      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null; auto_approve: number | null; manual_approvals: number | null } | null
+    const existing = this.db.query('select agent, agent_desktop, anchor_pid, anchor_started, phone_owned, keys, cwd, announced, last_turn_id, auto_approve, manual_approvals, context from sessions where id = ?')
+      .get(session_id) as { agent: string | null; agent_desktop: number; anchor_pid: number | null; anchor_started: string | null; phone_owned: number; keys: string | null; cwd: string | null; announced: number; last_turn_id: string | null; auto_approve: number | null; manual_approvals: number | null; context: string | null } | null
     const agentName = agent ?? existing?.agent ?? 'claude'
     const agentDesktop = agent_desktop ?? existing?.agent_desktop === 1
     // A new launcher process for the same session id is a new terminal: the old draft and the
@@ -1041,9 +1076,9 @@ export class Watcher {
     const canReceive = capability.can_receive_prompts ? 1 : 0
     this.db.run(
       `insert or replace into sessions
-        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id, auto_approve, manual_approvals)
-        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?, ?)`,
-      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0, existing?.manual_approvals ?? 0],
+        (id, cwd, keys, composer, updated, agent, agent_desktop, ended, anchor_pid, anchor_started, anchor_missing_since, phone_owned, announced, can_receive, last_turn_id, auto_approve, manual_approvals, context)
+        values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?, ?, ?)`,
+      [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0, existing?.manual_approvals ?? 0, existing?.context ?? null],
     )
     if (announced) {
       this.emit('session_start', session_id, {
@@ -1052,6 +1087,7 @@ export class Watcher {
         ...(existing?.last_turn_id ? { last_turn_id: existing.last_turn_id } : {}),
         ...this.autoApproveField(existing?.auto_approve),
         ...this.manualApprovalsField(existing?.manual_approvals),
+        ...this.contextField(existing?.context),
       })
       this.refreshCommands(session_id, cwd, true)
     }
@@ -1268,9 +1304,9 @@ export class Watcher {
   /// did not change, so `refreshCapabilities` would skip these rows.
   private refreshPredictionCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, last_turn_id, auto_approve, manual_approvals from sessions
+      `select id, cwd, agent, last_turn_id, auto_approve, manual_approvals, context from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1 and lower(agent) = 'codex'`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number; context: string | null }[]
     for (const r of rows) {
       this.emit('session_start', r.id, {
         cwd: r.cwd, machine: this.machine ?? hostname(), agent: r.agent ?? 'codex',
@@ -1279,6 +1315,7 @@ export class Watcher {
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
         ...this.autoApproveField(r.auto_approve),
         ...this.manualApprovalsField(r.manual_approvals),
+        ...this.contextField(r.context),
       })
     }
   }
@@ -1519,8 +1556,8 @@ export class Watcher {
   /// Brings a held-back desktop session onto the phone once it has real activity. Sessions created
   /// by an app's own model requests stay invisible until then.
   announce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
-      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null; auto_approve: number; manual_approvals: number } | null
+    const row = this.db.query('select cwd, agent, agent_desktop, announced, last_turn_id, auto_approve, manual_approvals, context from sessions where id = ?')
+      .get(session_id) as { cwd: string | null; agent: string | null; agent_desktop: number; announced: number; last_turn_id: string | null; auto_approve: number; manual_approvals: number; context: string | null } | null
     if (!row || row.announced === 1) return
     const capability = this.capabilityBody(row.agent, row.agent_desktop === 1)
     this.db.run('update sessions set announced = 1, can_receive = ? where id = ?', [capability.can_receive_prompts ? 1 : 0, session_id])
@@ -1530,6 +1567,7 @@ export class Watcher {
       ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
       ...this.autoApproveField(row.auto_approve),
       ...this.manualApprovalsField(row.manual_approvals),
+      ...this.contextField(row.context),
     })
     this.refreshCommands(session_id, row.cwd, true)
   }
@@ -1539,9 +1577,9 @@ export class Watcher {
   /// because `session_start` is the only message that carries capabilities.
   refreshCapabilities() {
     const rows = this.db.query(
-      `select id, cwd, agent, can_receive, last_turn_id, auto_approve, manual_approvals from sessions
+      `select id, cwd, agent, can_receive, last_turn_id, auto_approve, manual_approvals, context from sessions
         where ended = 0 and announced = 1 and agent_desktop = 1`,
-    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number }[]
+    ).all() as { id: string; cwd: string | null; agent: string | null; can_receive: number | null; last_turn_id: string | null; auto_approve: number; manual_approvals: number; context: string | null }[]
     for (const r of rows) {
       const capability = this.capabilityBody(r.agent, true)
       const canReceive = capability.can_receive_prompts ? 1 : 0
@@ -1553,6 +1591,7 @@ export class Watcher {
         ...(r.last_turn_id ? { last_turn_id: r.last_turn_id } : {}),
         ...this.autoApproveField(r.auto_approve),
         ...this.manualApprovalsField(r.manual_approvals),
+        ...this.contextField(r.context),
       })
       // A sidecar that just became healthy must not leave prompts queued until an unrelated
       // presence or hook event. The worker itself re-checks the gate and health.
@@ -2036,10 +2075,11 @@ export class Watcher {
   /// Re-sends the full `session_start` body after a state change with no hook of its own, so
   /// every paired phone reconciles the level it shows.
   private reannounce(session_id: string) {
-    const row = this.db.query('select cwd, agent, agent_desktop, composer, announced, last_turn_id, auto_approve, manual_approvals from sessions where id = ?')
+    const row = this.db.query('select cwd, agent, agent_desktop, composer, announced, last_turn_id, auto_approve, manual_approvals, context from sessions where id = ?')
       .get(session_id) as {
         cwd: string | null; agent: string | null; agent_desktop: number; composer: string | null
         announced: number; last_turn_id: string | null; auto_approve: number; manual_approvals: number
+        context: string | null
       } | null
     if (!row || row.announced !== 1) return
     this.emit('session_start', session_id, {
@@ -2049,6 +2089,7 @@ export class Watcher {
       ...(row.last_turn_id ? { last_turn_id: row.last_turn_id } : {}),
       ...this.autoApproveField(row.auto_approve),
       ...this.manualApprovalsField(row.manual_approvals),
+      ...this.contextField(row.context),
     })
   }
 

@@ -20,7 +20,9 @@
 // in charge by default, and a chat can opt into phone gating while Away.
 // 0.5.22 anchors desktop sessions on the app's own process and ignores the app's idle
 // SessionEnd, so evicting an idle thread no longer marks the chat ended on the phone.
-export const VERSION = '0.5.22'
+// 0.5.23 publishes per-session model/effort/context usage on `session_context`, refreshed from
+// each agent's own transcript or rollout after every response.
+export const VERSION = '0.5.23'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
@@ -31,4 +33,6 @@ export const VERSION = '0.5.22'
 // `session_start`, so the phone only offers per-chat automation to a laptop that enforces it.
 // 12 adds `manual_approvals_supported`/`manual_approvals` to `session_start` and a `manual`
 // field on the existing approval control, so the phone can choose who answers desktop apps.
-export const PROTOCOL = 12
+// 13 adds `session_context` and the `context` snapshot field, so a phone only shows usage from a
+// laptop that refreshes it after every response.
+export const PROTOCOL = 13
