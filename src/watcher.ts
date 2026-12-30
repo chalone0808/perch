@@ -28,6 +28,7 @@ import {
 } from './session-start'
 import { ensureProjectTrust } from './trust'
 import { acquireUpdateLock } from './update-lock'
+import { Tmux, resolveTmux, windowName, type TmuxConfig } from './tmux'
 import {
   CodexNativePredictionProvider,
   type PredictionAvailability,
@@ -453,6 +454,27 @@ export function hasLocalPhones(dbPath = `${HOME}/perch.db`): boolean {
   } finally { db.close() }
 }
 
+/// A running phone-start launcher: a tmux pane, or a detached `perch <agent>` process.
+export interface StartPty {
+  pid: number
+  keysSock: string
+  kill: () => void
+  alive: () => boolean
+}
+
+/// Phone-start tmux config: ~/.perch/tmux.json ({ socket?, session? }). Malformed files are ignored.
+function readTmuxConfig(perchHome: string): TmuxConfig {
+  const base: TmuxConfig = {}
+  try {
+    const raw = JSON.parse(readFileSync(join(perchHome, 'tmux.json'), 'utf8'))
+    if (typeof raw?.socket === 'string' && raw.socket.trim()) base.socket = raw.socket.trim()
+    if (typeof raw?.session === 'string' && raw.session.trim()) base.session = raw.session.trim()
+  } catch {}
+  if (process.env.PERCH_TMUX_SOCKET) base.socket = process.env.PERCH_TMUX_SOCKET
+  if (process.env.PERCH_TMUX_SESSION) base.session = process.env.PERCH_TMUX_SESSION
+  return base
+}
+
 type PendingStart = {
   ref: string
   agent: StartAgent
@@ -465,6 +487,8 @@ type PendingStart = {
   /// The launcher passed the prompt to the agent, so SessionStart implies it was already sent.
   launchedWithPrompt?: boolean
   timer: ReturnType<typeof setTimeout>
+  watch?: ReturnType<typeof setInterval>
+  kill: () => void
 }
 
 type PredictionRequester = { phone: string; requestId: string; expiresAt: number }
@@ -638,15 +662,43 @@ export class Watcher {
   private draftTokens = new Map<string, { phone: string; session: string; expires: number }>()
   // Bodies that must never reach SQLite (a prepare token), resolved from memory when sealing.
   private transientBodies = new Map<string, unknown>()
-  /// Starts a detached `perch <agent>` launcher in the target folder. The launcher owns the PTY,
-  /// keys socket, and screen bridge; it survives a watcher restart.
-  spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): ChildProcess => {
+  // Phone starts run in a tmux window when tmux is available; injectable so tests can stub it.
+  tmux: Tmux | null = null
+  /// Starts a `perch <agent>` launcher in a tmux window, falling back to a detached process when
+  /// tmux is absent or the window cannot be created. The launcher owns the PTY, keys socket, and
+  /// screen bridge; it survives a watcher restart.
+  spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): StartPty => {
+    const perchTs = join(import.meta.dir, 'perch.ts')
+    if (this.tmux) {
+      const command = [
+        'env', `PERCH_START_REF=${ref}`,
+        ...(prompt ? [`PERCH_START_PROMPT=${prompt}`] : []),
+        process.execPath, perchTs, agent,
+      ]
+      const window = windowName(ref)
+      try {
+        this.tmux.ensureSession(cwd, window, command)
+        const pane = this.tmux.newWindow(cwd, window, command)
+        const pid = pane ? this.tmux.panePid(pane) : null
+        if (pane && pid) {
+          return {
+            pid,
+            keysSock: join(this.perchHome, 'keys', `${pid}.sock`),
+            kill: () => this.tmux?.killPane(pane),
+            alive: () => { try { process.kill(pid, 0); return true } catch { return false } },
+          }
+        }
+        if (pane) this.tmux.killPane(pane)
+      } catch {
+        // fall through to the detached launcher
+      }
+    }
     const dir = join(this.perchHome, 'logs')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const logPath = join(dir, `start-${ref.replace(/[^A-Za-z0-9_-]/g, '_')}.log`)
     const log = openSync(logPath, 'a')
     chmodSync(logPath, 0o600)
-    const child = spawn(process.execPath, [join(import.meta.dir, 'perch.ts'), agent], {
+    const child = spawn(process.execPath, [perchTs, agent], {
       cwd,
       detached: true,
       stdio: ['ignore', log, log],
@@ -658,7 +710,13 @@ export class Watcher {
     })
     child.unref()
     try { closeSync(log) } catch {}
-    return child
+    const pid = child.pid!
+    return {
+      pid,
+      keysSock: join(this.perchHome, 'keys', `${pid}.sock`),
+      kill: () => { try { process.kill(pid, 'SIGTERM') } catch {} },
+      alive: () => { try { process.kill(pid, 0); return true } catch { return false } },
+    }
   }
   // The phone's terminal-menu bridge. `perch claude` serves its visible screen on the same
   // private socket; tests stub this with a canned snapshot.
@@ -707,6 +765,8 @@ export class Watcher {
     this.env = opts.env ?? process.env
     this.hasRelayConfig = opts.hasRelayConfig ?? true
     this.machine = opts.machine
+    const tmuxBin = resolveTmux()
+    this.tmux = tmuxBin ? new Tmux(tmuxBin, readTmuxConfig(this.perchHome)) : null
     this.db.exec(`
       create table if not exists outbox (seq integer primary key autoincrement, id text unique, json text, relay_acked integer not null default 0, created integer not null default 0);
       create table if not exists inbox (id text primary key, session_id text, type text, body text, state text);
@@ -2464,6 +2524,7 @@ export class Watcher {
     const pending = [...this.pendingStarts.values()].find((p) => p.keysSock === keys)
     if (!pending) return
     clearTimeout(pending.timer)
+    if (pending.watch) clearInterval(pending.watch)
     this.pendingStarts.delete(pending.ref)
     this.db.run('update sessions set phone_owned = 1 where id = ?', [session_id])
     this.emitStartResult(pending.ref, true, session_id, {
@@ -2483,8 +2544,9 @@ export class Watcher {
     const pending = this.pendingStarts.get(ref)
     if (!pending) return
     clearTimeout(pending.timer)
+    if (pending.watch) clearInterval(pending.watch)
     this.pendingStarts.delete(ref)
-    try { process.kill(pending.pid, 'SIGTERM') } catch {}
+    try { pending.kill() } catch {}
     this.emitStartResult(ref, false, null, { error })
   }
 
@@ -2533,28 +2595,28 @@ export class Watcher {
       return fail(`Could not prepare ${agent} trust for this folder: ${e instanceof Error ? e.message : String(e)}`)
     }
 
-    let child: ChildProcess
+    let pty: StartPty
     try {
-      child = this.spawnSession(agent as StartAgent, cwd, ref, prompt)
+      pty = this.spawnSession(agent as StartAgent, cwd, ref, prompt)
     } catch (e) {
       return fail(`Could not start ${agent}: ${e instanceof Error ? e.message : String(e)}`)
     }
-    const pid = child.pid
+    const pid = pty.pid
     if (!pid) return fail(`Could not start ${agent}.`)
-    const keysSock = join(this.perchHome, 'keys', `${pid}.sock`)
     const timer = setTimeout(() => this.failPendingStart(ref, 'Timed out waiting for the agent to start.'), this.startTimeoutMs)
     timer.unref?.()
+    const watch = setInterval(() => {
+      if (this.pendingStarts.has(ref) && !pty.alive()) {
+        this.failPendingStart(ref, 'The agent exited before starting.')
+      }
+    }, 1000)
+    watch.unref?.()
     this.pendingStarts.set(ref, {
-      ref, agent: agent as StartAgent, cwd, keysSock, pid, deadline: now + this.startTimeoutMs,
-      warnings, timer,
+      ref, agent: agent as StartAgent, cwd, keysSock: pty.keysSock, pid, deadline: now + this.startTimeoutMs,
+      warnings, timer, watch, kill: pty.kill,
       ...(prompt ? { prompt, launchedWithPrompt: agent !== 'claude' } : {}),
     })
     this.startTimes.push(now)
-    child.once('exit', (code) => {
-      if (this.pendingStarts.has(ref)) {
-        this.failPendingStart(ref, `The agent exited before starting (${code ?? 'signal'}).`)
-      }
-    })
   }
 
   private sendStartConfig(m: Msg) {

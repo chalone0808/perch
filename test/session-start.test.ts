@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -110,9 +109,9 @@ describe('watcher start/end flow', () => {
     try {
       writeStartConfig(home, { enabled: true, root, agents: {} })
       const w = new Watcher(':memory:', { home, env: {} })
-      const child = new EventEmitter() as any
-      child.pid = 4321
-      w.spawnSession = () => child
+      w.spawnSession = () => ({
+        pid: 4321, keysSock: join(home, 'keys', '4321.sock'), kill() {}, alive: () => true,
+      })
       w.receive({
         id: 'm1', type: 'start_session', session_id: null, ts: '',
         body: { ref: 'r1', agent: 'claude', name: 'demo' },
@@ -147,9 +146,7 @@ describe('watcher start/end flow', () => {
       let captured: { agent: string; cwd: string; ref: string; prompt: string } | null = null
       w.spawnSession = (agent, cwd, ref, prompt = '') => {
         captured = { agent, cwd, ref, prompt }
-        const child = new EventEmitter() as any
-        child.pid = 5555
-        return child
+        return { pid: 5555, keysSock: join(home, 'keys', '5555.sock'), kill() {}, alive: () => true }
       }
       w.receive({
         id: 'm1', type: 'start_session', session_id: null, ts: '',

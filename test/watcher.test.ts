@@ -2341,6 +2341,48 @@ test('a new session in the same terminal ends the old one and fails its queued m
   expect(old.keys).toBeNull() // nothing more will be typed into the switched terminal
 })
 
+test('a phone start runs perch in a tmux window and correlates by pane pid', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const calls: string[][] = []
+  const panes = new Map<string, number>()
+  let nextPane = 1
+  w.tmux = {
+    hasSession: () => true,
+    ensureSession: () => {},
+    newWindow: (_cwd: string, _window: string, command: string[]) => {
+      calls.push(command)
+      const pane = `%${nextPane}`
+      panes.set(pane, 4242)
+      nextPane++
+      return pane
+    },
+    panePid: (pane: string) => panes.get(pane) ?? null,
+    killPane: () => {},
+    listPanes: () => [],
+  } as any
+  const result = w.spawnSession('claude', '/work', 'ref1', 'hello')
+  expect(calls[0][0]).toBe('env')
+  expect(calls[0]).toContain('PERCH_START_REF=ref1')
+  expect(calls[0]).toContain('PERCH_START_PROMPT=hello')
+  expect(result.pid).toBe(4242)
+  expect(result.keysSock).toBe(join(w.perchHome, 'keys', '4242.sock'))
+})
+
+test('a missing tmux falls back to the detached launcher', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))
+  try {
+    w.tmux = null
+    // An unknown agent makes the launcher print usage and exit instead of starting a real agent.
+    const pty = w.spawnSession('inert' as any, cwd, 'ref2', '')
+    expect(pty.pid).toBeGreaterThan(0)
+    expect(pty.keysSock).toBe(join(w.perchHome, 'keys', `${pty.pid}.sock`))
+    pty.kill()
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
 test('startup reconcile ends dead sessions and old sessions sharing a live terminal', () => {
   const w = new Watcher(':memory:', { home: HOME })
   const live = `/tmp/perch-live-${crypto.randomUUID()}` // no pid suffix, so only existence is checked
