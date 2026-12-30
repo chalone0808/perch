@@ -1,8 +1,18 @@
 import { expect, test } from 'bun:test'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   resolveTmux, serverArgs, sessionName, windowName,
-  newSessionArgs, newWindowArgs, panePidArgs, killPaneArgs,
+  newSessionArgs, newWindowArgs, panePidArgs, killPaneArgs, Tmux,
 } from '../src/tmux'
+
+function executable(dir: string, name = 'tmux'): string {
+  const path = join(dir, name)
+  writeFileSync(path, '#!/bin/sh\n')
+  chmodSync(path, 0o755)
+  return path
+}
 
 test('tmux defaults and socket args', () => {
   expect(sessionName({})).toBe('perch')
@@ -34,6 +44,53 @@ test('pane and kill commands target the pane id', () => {
 })
 
 test('resolveTmux honors PERCH_TMUX before PATH', () => {
-  const found = resolveTmux({ PERCH_TMUX: '/opt/homebrew/bin/tmux', PATH: '/usr/bin' })
-  expect(found).toBe('/opt/homebrew/bin/tmux')
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const explicit = executable(dir, 'explicit-tmux')
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    executable(bin)
+    expect(resolveTmux({ PERCH_TMUX: explicit, PATH: bin })).toBe(explicit)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveTmux finds tmux on PATH when PERCH_TMUX is unset', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    const tmux = executable(bin)
+    expect(resolveTmux({ PATH: bin })).toBe(tmux)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveTmux ignores non-executable files and directories', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const plain = join(dir, 'plain-tmux')
+    writeFileSync(plain, 'not executable')
+    chmodSync(plain, 0o644)
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    mkdirSync(join(bin, 'tmux'))
+    expect(resolveTmux({ PERCH_TMUX: plain, PATH: bin }, [])).toBeNull()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveTmux returns null when no usable tmux exists', () => {
+  expect(resolveTmux({ PATH: '' }, [])).toBeNull()
+})
+
+test('Tmux.run reports a missing binary instead of throwing', () => {
+  const r = new Tmux(join(tmpdir(), 'perch-no-such-bin', 'tmux'), { socket: 'perch-test' })
+    .run(['list-panes', '-a'])
+  expect(r.code).toBe(1)
+  expect(r.out).toBe('')
+  expect(r.err.length).toBeGreaterThan(0)
 })

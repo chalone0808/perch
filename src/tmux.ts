@@ -1,19 +1,34 @@
-import { existsSync } from 'node:fs'
+import { accessSync, constants, statSync } from 'node:fs'
 
 export type TmuxConfig = { socket?: string; session?: string }
 export const DEFAULT_TMUX_SESSION = 'perch'
+export const TMUX_FALLBACKS = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux']
+
+/// A candidate must be a regular file we can execute; a stale or non-executable path is no tmux.
+function usable(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /// Resolve the tmux binary without assuming launchd's minimal PATH.
-export function resolveTmux(env: Record<string, string | undefined> = process.env): string | null {
+export function resolveTmux(
+  env: Record<string, string | undefined> = process.env,
+  fallbacks: readonly string[] = TMUX_FALLBACKS,
+): string | null {
   const explicit = env.PERCH_TMUX
-  if (explicit && existsSync(explicit)) return explicit
+  if (explicit && usable(explicit)) return explicit
   for (const dir of (env.PATH ?? '').split(':')) {
     if (!dir) continue
     const p = `${dir}/tmux`
-    if (existsSync(p)) return p
+    if (usable(p)) return p
   }
-  for (const p of ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux']) {
-    if (existsSync(p)) return p
+  for (const p of fallbacks) {
+    if (usable(p)) return p
   }
   return null
 }
@@ -43,8 +58,12 @@ export class Tmux {
   constructor(readonly bin: string, readonly cfg: TmuxConfig = {}) {}
 
   run(args: string[]): { code: number; out: string; err: string } {
-    const p = Bun.spawnSync([this.bin, ...args], { stdout: 'pipe', stderr: 'pipe' })
-    return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() }
+    try {
+      const p = Bun.spawnSync([this.bin, ...args], { stdout: 'pipe', stderr: 'pipe' })
+      return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() }
+    } catch (e) {
+      return { code: 1, out: '', err: e instanceof Error ? e.message : String(e) }
+    }
   }
 
   hasSession(): boolean {
