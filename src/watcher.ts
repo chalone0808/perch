@@ -167,9 +167,13 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
 /// A process's start time (`ps` lstart), stable for the process's whole lifetime and different
-/// when a pid has been reused. Null when the pid is gone.
+/// when a pid has been reused. Null when the pid is gone. LC_ALL=C pins the weekday/month spelling:
+/// anchors recorded under one locale must still compare under another.
 export function processStartTime(pid: number): string | null {
-  const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
+  const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C' },
+  })
   return out.status === 0 && typeof out.stdout === 'string' ? out.stdout.trim() : null
 }
 
@@ -683,6 +687,10 @@ export class Watcher {
   private transientBodies = new Map<string, unknown>()
   // Phone starts run in a tmux window when tmux is available; injectable so tests can stub it.
   tmux: Tmux | null = null
+  // A phone retry loop must not flood watcher.log with the same tmux failure.
+  tmuxFallbackLogMs = 60_000
+  private tmuxFallbackLogged = new Map<string, number>()
+  private tmuxMissingLogged = false
   /// Starts a `perch <agent>` launcher in a tmux window named after the validated session (or
   /// the start ref), falling back to a detached process when tmux is absent or the window cannot
   /// be created. The launcher owns the PTY, keys socket, and screen bridge; it survives a watcher
@@ -701,10 +709,18 @@ export class Watcher {
         process.execPath, perchTs, agent,
       ]
       const windowLabel = windowName(window ?? ref)
+      let reason: string | null = null
       try {
         // A newly created session's first window already runs the launcher; reuse its pane
         // instead of starting a second agent in a second window.
-        const pane = this.tmux.ensureSession(cwd, windowLabel, command) ?? this.tmux.newWindow(cwd, windowLabel, command)
+        let pane = this.tmux.ensureSession(cwd, windowLabel, command)
+        if (!pane) {
+          // null means the session already existed, or creating it failed; lastError is set in
+          // the latter case.
+          if (this.tmux.lastError) reason = `session setup failed: ${this.tmux.lastError}`
+          pane = this.tmux.newWindow(cwd, windowLabel, command)
+          if (!pane) reason = `new-window failed: ${this.tmux.lastError ?? 'no pane id returned'}`
+        }
         const pid = pane ? this.tmux.panePid(pane) : null
         if (pane && pid) {
           return {
@@ -714,10 +730,19 @@ export class Watcher {
             alive: () => { try { process.kill(pid, 0); return true } catch { return false } },
           }
         }
-        if (pane) this.tmux.killPane(pane)
-      } catch {
-        // fall through to the detached launcher
+        if (pane) {
+          reason = `pane pid lookup failed: ${this.tmux.lastError ?? 'no pid returned'}`
+          this.tmux.killPane(pane)
+        }
+      } catch (e) {
+        reason = `start failed: ${e instanceof Error ? e.message : String(e)}`
       }
+      if (reason) this.logTmuxFallback(ref, reason)
+    } else if (!this.tmuxMissingLogged) {
+      // Once per watcher, not once per start: the log is for the operator noticing why phone
+      // sessions are not visible in tmux.
+      this.tmuxMissingLogged = true
+      console.error(new Date().toISOString(), 'tmux not found; phone sessions will use detached launchers')
     }
     const dir = join(this.perchHome, 'logs')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -743,6 +768,15 @@ export class Watcher {
       kill: () => { try { process.kill(pid, 'SIGTERM') } catch {} },
       alive: () => { try { process.kill(pid, 0); return true } catch { return false } },
     }
+  }
+  /// Log why a phone start could not use tmux. The reason reaches watcher.log through the
+  /// watcher's stderr; a repeated start for the same ref is silenced for `tmuxFallbackLogMs`.
+  private logTmuxFallback(ref: string, reason: string) {
+    const now = Date.now()
+    const last = this.tmuxFallbackLogged.get(ref)
+    if (last !== undefined && now - last < this.tmuxFallbackLogMs) return
+    this.tmuxFallbackLogged.set(ref, now)
+    console.error(new Date().toISOString(), `tmux fallback for ${ref}: ${reason}`)
   }
   // The phone's terminal-menu bridge. `perch claude` serves its visible screen on the same
   // private socket; tests stub this with a canned snapshot.
@@ -3935,10 +3969,11 @@ export class Watcher {
     // liveness path calls /status far too often to pay for it.
     const panes = tmux ? (this.tmux?.listPanes() ?? []) : []
     const sessions = (this.db.query(`
-        select s.id, s.cwd, s.updated, s.keys,
+        select s.id, s.cwd, s.agent, s.updated, s.keys,
           (select count(*) from inbox i where i.session_id = s.id and i.state = 'queued') queued
         from sessions s order by s.updated desc`).all() as {
-      id: string; cwd: string | null; updated: string; keys: string | null; queued: number
+      id: string; cwd: string | null; agent: string | null; updated: string
+      keys: string | null; queued: number
     }[]).map(({ keys, ...row }) => {
       const target = matchTmuxTarget(keys, panes)
       return target ? { ...row, tmux: target } : row
@@ -3948,6 +3983,9 @@ export class Watcher {
       protocol: PROTOCOL,
       ...(this.machine ? { machine: this.machine } : {}),
       ...(this.machineId ? { machine_id: this.machineId } : {}),
+      // From the resolved binary alone: the hook liveness path calls /status far too often to
+      // spawn tmux just to answer this.
+      tmux_available: this.tmux !== null,
       away: this.away,
       outbox: (this.db.query('select count(*) n from outbox').get() as { n: number }).n,
       sessions,

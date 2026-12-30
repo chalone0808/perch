@@ -1,4 +1,4 @@
-import { test, expect } from 'bun:test'
+import { test, expect, spyOn } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -2351,6 +2351,39 @@ test('status maps a session keys socket to its tmux target', () => {
   expect(matchTmuxTarget(null, panes)).toBeNull()
 })
 
+test('status reports tmux availability without spawning a subprocess', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.tmux = null
+  expect(w.status().tmux_available).toBe(false)
+
+  // The plain payload (the hook liveness path) must answer from state alone.
+  let calls = 0
+  w.tmux = {
+    hasSession: () => (calls++, false),
+    ensureSession: () => (calls++, null),
+    newWindow: () => (calls++, null),
+    panePid: () => (calls++, null),
+    killPane: () => { calls++ },
+    listPanes: () => (calls++, []),
+  } as any
+  expect(w.status().tmux_available).toBe(true)
+  expect(calls).toBe(0)
+  // The opt-in target lookup is the only path allowed to touch tmux.
+  expect(w.status({ tmux: true }).tmux_available).toBe(true)
+  expect(calls).toBe(1)
+})
+
+test('status lists each session agent alongside its folder', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.tmux = null
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/tmp/k.sock', agent: 'codex' })
+  w.sessionStart({ session_id: 's2', cwd: '/y', keys: '/tmp/k2.sock' })
+  const rows = w.status().sessions as any[]
+  expect(rows.find((r) => r.id === 's1')).toMatchObject({ agent: 'codex', cwd: '/x' })
+  // An agent-less start defaults to Claude exactly as the session row does.
+  expect(rows.find((r) => r.id === 's2')).toMatchObject({ agent: 'claude', cwd: '/y' })
+})
+
 test('status adds a tmux target to matching sessions and omits it otherwise', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.tmux = null
@@ -2504,6 +2537,57 @@ test('a missing tmux falls back to the detached launcher', () => {
   }
 })
 
+test('a missing tmux is reported once, not on every phone start', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))
+  const errors: string[] = []
+  const spy = spyOn(console, 'error').mockImplementation((...args: any[]) => { errors.push(args.map(String).join(' ')) })
+  try {
+    w.tmux = null
+    // An unknown agent makes each fallback launcher print usage and exit instead of starting one.
+    w.spawnSession('inert' as any, cwd, 'ref-missing-a', '').kill()
+    w.spawnSession('inert' as any, cwd, 'ref-missing-b', '').kill()
+    const notes = errors.filter((e) => e.includes('tmux not found'))
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('detached launchers')
+  } finally {
+    spy.mockRestore()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a failed tmux step logs its reason before falling back, once per ref', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.tmuxFallbackLogMs = 60_000
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))
+  const tmux = {
+    lastError: 'no server running on /tmp/tmux-501/default',
+    hasSession: () => false,
+    ensureSession: () => null,
+    newWindow: () => null,
+    panePid: () => null,
+    killPane: () => {},
+    listPanes: () => [],
+  }
+  w.tmux = tmux as any
+  const errors: string[] = []
+  const spy = spyOn(console, 'error').mockImplementation((...args: any[]) => { errors.push(args.map(String).join(' ')) })
+  try {
+    // Each failure falls back to a detached launcher; the inert agent exits immediately.
+    w.spawnSession('inert' as any, cwd, 'ref-fail', '').kill()
+    w.spawnSession('inert' as any, cwd, 'ref-fail', '').kill()
+    w.spawnSession('inert' as any, cwd, 'ref-fail-other', '').kill()
+    const reasons = errors.filter((e) => e.includes('tmux fallback'))
+    expect(reasons).toHaveLength(2) // one for ref-fail, one for the other ref
+    expect(reasons[0]).toContain('ref-fail:')
+    expect(reasons[0]).toContain('no server running')
+    expect(reasons[1]).toContain('ref-fail-other:')
+  } finally {
+    spy.mockRestore()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
 test('startup reconcile ends dead sessions and old sessions sharing a live terminal', () => {
   const w = new Watcher(':memory:', { home: HOME })
   const live = `/tmp/perch-live-${crypto.randomUUID()}` // no pid suffix, so only existence is checked
@@ -2536,6 +2620,26 @@ test('a CLI session records its launcher process start time as the anchor', () =
       anchor_started: processStartTime(process.pid),
     })
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// `ps` localizes lstart (for example a French locale prints a different weekday/month spelling),
+// and anchors are compared as strings later, possibly under a different locale.
+test('processStartTime asks ps for a locale-stable start time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-ps-'))
+  const seen = join(dir, 'locale')
+  const fake = join(dir, 'ps')
+  writeFileSync(fake, `#!/bin/sh\necho "$LC_ALL" > "${seen}"\necho "Mon Jan  1 00:00:00 2001"\n`)
+  chmodSync(fake, 0o755)
+  const previous = process.env.PATH
+  process.env.PATH = `${dir}:${previous ?? ''}`
+  try {
+    expect(processStartTime(4242)).toBe('Mon Jan  1 00:00:00 2001')
+    expect(readFileSync(seen, 'utf8').trim()).toBe('C')
+  } finally {
+    if (previous === undefined) delete process.env.PATH
+    else process.env.PATH = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('reconcile keeps a CLI session whose anchor start time still matches', () => {
