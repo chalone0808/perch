@@ -34,7 +34,11 @@ export function resolveTmux(
 }
 
 export const serverArgs = (cfg: TmuxConfig): string[] => (cfg.socket ? ['-L', cfg.socket] : [])
-export const sessionName = (cfg: TmuxConfig): string => cfg.session?.trim() || DEFAULT_TMUX_SESSION
+// A session name is the `session` part of every target (`session:window.pane`), so a colon or a
+// dot inside it makes `-t <name>` parse as a window/pane target and the lookup fails. tmux accepts
+// both characters at creation, so sanitize the configured name instead of letting it break.
+export const sessionName = (cfg: TmuxConfig): string =>
+  (cfg.session ?? '').trim().replace(/[\x00-\x1f\x7f:.]/g, '_').slice(0, 64) || DEFAULT_TMUX_SESSION
 export const windowName = (name: string): string =>
   name.replace(/[\x00-\x1f\x7f:]/g, '_').slice(0, 64) || 'session'
 
@@ -55,14 +59,33 @@ export const listPanesArgs = (cfg: TmuxConfig): string[] =>
     '#{pane_id} #{pane_pid} #{session_name}:#{window_index}.#{pane_index}']
 
 export class Tmux {
-  constructor(readonly bin: string, readonly cfg: TmuxConfig = {}) {}
+  // The failure reason from the last `run`, or null after a successful call. The watcher logs it
+  // before falling back to a detached launcher, so the reason reaches watcher.log.
+  lastError: string | null = null
+
+  constructor(readonly bin: string, readonly cfg: TmuxConfig = {}, readonly timeoutMs = 5000) {}
 
   run(args: string[]): { code: number; out: string; err: string } {
+    const label = args[0] ?? 'command'
     try {
-      const p = Bun.spawnSync([this.bin, ...args], { stdout: 'pipe', stderr: 'pipe' })
-      return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() }
+      const p = Bun.spawnSync([this.bin, ...args], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: this.timeoutMs,
+      })
+      const out = p.stdout.toString()
+      const err = p.stderr.toString()
+      // A hung tmux (dead server socket, stuck config) must not hang the watcher forever.
+      if ((p as { exitedDueToTimeout?: boolean }).exitedDueToTimeout) {
+        this.lastError = `tmux ${label} timed out after ${this.timeoutMs}ms`
+        return { code: 1, out, err: err || this.lastError }
+      }
+      const code = p.exitCode ?? 1
+      this.lastError = code === 0 ? null : (err.trim() || `tmux ${label} exited with code ${code}`)
+      return { code, out, err }
     } catch (e) {
-      return { code: 1, out: '', err: e instanceof Error ? e.message : String(e) }
+      this.lastError = e instanceof Error ? e.message : String(e)
+      return { code: 1, out: '', err: this.lastError }
     }
   }
 

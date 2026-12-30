@@ -43,6 +43,15 @@ test('window names lose tmux separators and control characters', () => {
   expect(windowName('')).toBe('session')
 })
 
+// A session name is a target prefix (`<session>:<window>.<pane>`), so a colon or a dot inside it
+// makes every later `-t <name>` lookup fail; tmux itself accepts both characters at creation.
+test('session names lose tmux target separators and control characters', () => {
+  expect(sessionName({ session: 'perch:work' })).toBe('perch_work')
+  expect(sessionName({ session: 'a.b\u0007' })).toBe('a_b_')
+  expect(sessionName({ session: '   ' })).toBe('perch')
+  expect(sessionName({ session: 'x'.repeat(80) })).toHaveLength(64)
+})
+
 test('new session/window commands are argv arrays with env-prefixed command', () => {
   const command = ['env', 'PERCH_START_REF=r1', '/usr/bin/bun', '/x/perch.ts', 'claude']
   expect(newSessionArgs({}, 'demo', '/work', command)).toEqual([
@@ -132,9 +141,37 @@ test('ensureSession returns null when creating the session fails', () => {
 })
 
 test('Tmux.run reports a missing binary instead of throwing', () => {
-  const r = new Tmux(join(tmpdir(), 'perch-no-such-bin', 'tmux'), { socket: 'perch-test' })
-    .run(['list-panes', '-a'])
+  const t = new Tmux(join(tmpdir(), 'perch-no-such-bin', 'tmux'), { socket: 'perch-test' })
+  expect(t.lastError).toBeNull()
+  const r = t.run(['list-panes', '-a'])
   expect(r.code).toBe(1)
   expect(r.out).toBe('')
   expect(r.err.length).toBeGreaterThan(0)
+  // The watcher logs this reason before falling back to a detached launcher.
+  expect(t.lastError).toBe(r.err.trim())
+})
+
+test('Tmux.run clears lastError after a successful call', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const t = new Tmux(tmuxStub(dir, true), { socket: 'perch-test' })
+    expect(t.run(['list-panes', '-a']).code).toBe(0)
+    expect(t.lastError).toBeNull()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('Tmux.run times out instead of hanging the watcher', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const slow = join(dir, 'tmux')
+    writeFileSync(slow, '#!/bin/sh\nsleep 5\n')
+    chmodSync(slow, 0o755)
+    const t = new Tmux(slow, { socket: 'perch-test' }, 100)
+    const started = Date.now()
+    const r = t.run(['list-panes', '-a'])
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(r.code).toBe(1)
+    expect(t.lastError).toContain('timed out')
+    expect(t.lastError).toContain('100ms')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
