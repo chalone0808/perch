@@ -136,31 +136,43 @@ unchanged: they stay in whatever terminal or tmux session you launched them in.
 
 ```sh
 tmux attach -t perch
-tmux select-window -t perch:<name>
 ```
 
-Each window is named after the session. Moving a pane is safe: the launcher and
-the phone connection follow the process, not its position.
+Each window is named after the session. Window names may contain dots and may
+repeat, so prefer the exact target `perch status` prints
+(`session:window.pane`) over `perch:<name>`:
 
 ```sh
-tmux move-pane -s perch:<name> -t <session>:<window>
-tmux join-pane -s perch:<name> -t <session>
-tmux break-pane -s perch:<name>
+perch status                        # each session carries a target like perch:0.1
+tmux select-window -t perch:0.1
 ```
 
-`perch status` adds a `tmux` target (`session:window.pane`) to each session
-whose launcher pane it can find. Closing the pane ends the session, like
-**Chat Details → End Session** on the phone.
+Moving a pane is safe: the launcher and the phone connection follow the
+process, not its position. The same target is the source of a move.
 
-The session name and server socket can be changed in `~/.perch/tmux.json`
-(`{"session": "perch", "socket": "perch"}`) or with `PERCH_TMUX_SESSION` and
-`PERCH_TMUX_SOCKET` in the watcher's environment; restart the watcher
-(`perch restart`) after editing the file, and pass `-L <socket>` to tmux when
-a socket is set.
+```sh
+tmux move-pane -s perch:0.1 -t <your-session>:<window>
+tmux join-pane -s perch:0.1 -t <your-session>
+tmux break-pane -s perch:0.1
+```
+
+Closing the pane ends the session, like **Chat Details → End Session** on the
+phone. `perch status` adds the `tmux` target to each session whose launcher
+pane it can find.
+
+The session name and server socket can be changed in `~/.perch/tmux.json`. The
+usual file is just `{"session": "perch"}`; add `"socket": "perch"` as an
+optional key to move off the default tmux server, then pass `-L perch` to every
+tmux command. `PERCH_TMUX_SESSION` and `PERCH_TMUX_SOCKET` in the watcher's
+environment override the file; restart the watcher (`perch restart`) after
+changing either. A configured session name loses `:` and `.` (replaced with
+`_`), because both break tmux target parsing.
 
 tmux is optional. Without it, or if a window cannot be created, a phone start
-falls back to a detached launcher that logs to `~/.perch/logs/start-<ref>.log`;
-everything except tmux visibility works the same.
+falls back to a detached launcher and the watcher logs the reason to
+`~/.perch/watcher.log`; everything except tmux visibility works the same. That
+launcher's output goes to `~/.perch/logs/start-<ref>.log`: `<ref>` is the start
+request's session name with unsafe characters replaced by `_`.
 
 ## Client
 
@@ -247,8 +259,8 @@ Unpair on the phone (**Settings → Computers**, swipe left) or with
 history stay on the computer, and it can be paired again with a new code. The
 phone can only unpair a computer, never another phone.
 
-Config and state live in `~/.perch` (`config.json`, `local.json`, keys, hooks, socket, `perch.db`). Do not
-edit `config.json` by hand; re-pairing rewrites it.
+Config and state live in `~/.perch` (`config.json`, `local.json`, `tmux.json`, keys, hooks,
+logs, socket, `perch.db`). Do not edit `config.json` by hand; re-pairing rewrites it.
 
 ## Local Direct Mode (No Relay)
 
@@ -303,6 +315,36 @@ falls back safely. Relay support is learned from `X-Perch-Sync-Upload: gzip-v1`.
 a separate install with its own repository; update it by rerunning the relay's
 `setup.sh` on the server (or `git pull` and restart `perch-relay` for a manual
 checkout). Updating one does not update the other.
+
+## Login service
+
+The installer and every `perch update` register a per-user login service that starts the watcher
+at login. Sessions stay in sync without waiting for the first agent to run, and sessions that
+died with a reboot are marked ended:
+
+- macOS: `~/Library/LaunchAgents/app.perch.watcher.plist` (LaunchAgent `app.perch.watcher`)
+- Linux: `~/.config/systemd/user/perch.service` (systemd user unit `perch`)
+
+```sh
+perch service status     # installed / active / managed, and the service file
+perch service install    # install or refresh it, and hand a running watcher over to it
+perch service uninstall  # remove it and opt out of reinstalling
+```
+
+`perch update` installs or refreshes the service automatically, so the pulled checkout is what
+starts next login. `perch service uninstall` is a sticky opt-out: it writes
+`<perch-home>/service-disabled` (usually `~/.perch/service-disabled`), and later updates and
+`perch restart` leave the service off until `perch service install`, which clears the marker.
+
+On a headless Linux host, enable linger once so the user unit starts at boot instead of at
+login:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+Run `perch service uninstall` before deleting the checkout; otherwise the service keeps trying
+to start a watcher from a path that no longer exists.
 
 ## Versions
 
