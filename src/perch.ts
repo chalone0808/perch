@@ -7,6 +7,7 @@
 // perch unpair                 remove this laptop from the relay (local history stays here)
 // perch update                 git pull this client checkout, then reload the watcher
 // perch restart                reload the watcher after updating perch (agents keep running)
+// perch service install|uninstall|status  run the watcher at login (launchd / systemd user unit)
 // perch status                 sessions, queues, presence
 // perch version                client and relay versions
 // perch direct pair|devices|revoke|on|off|status  local direct mode pairing and management
@@ -23,6 +24,9 @@ import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
 import { acquireUpdateLock } from './update-lock'
 import { planUpdate } from './update-flow'
+import {
+  installService, uninstallService, restartService, serviceInstalled, launchAgentPath, userUnitPath,
+} from './service'
 import { TerminalScreen } from './screen'
 import {
   bracketedPaste, COMPOSER_PROTOCOL, ComposerTokens, readbackMatches, validateTransferText,
@@ -38,6 +42,9 @@ import {
 const [cmd, ...args] = process.argv.slice(2)
 // The checkout root, not src/: `perch update` needs the directory that owns .git.
 const REPO_ROOT = join(import.meta.dir, '..')
+// The OS account's home, where the login service file lives. Not the Perch state root (`HOME`
+// from watcher.ts), which PERCH_HOME can move.
+const osHome = () => process.env.HOME || homedir()
 // How long a phone approval stays answerable. Seven days by default; override with
 // PERCH_PERMISSION_TIMEOUT (seconds). JS timers top out just under 24.8 days.
 const MAX_HOOK_TIMEOUT = Math.floor(2_147_483_647 / 1000)
@@ -87,6 +94,53 @@ switch (cmd) {
   case 'restart':
     if (!(await restartWatcher())) process.exit(1)
     break
+  case 'service': {
+    const sub = args[0]
+    const home = osHome()
+    if (sub === 'install') {
+      try {
+        if (!installService({ home })) {
+          console.error('login service: not installed')
+          process.exit(1)
+        }
+      } catch (e) {
+        console.error(`login service: not installed (${e instanceof Error ? e.message : String(e)})`)
+        process.exit(1)
+      }
+      console.log('login service: installed')
+      break
+    }
+    if (sub === 'uninstall') {
+      if (!serviceInstalled(home)) {
+        console.log('login service: not installed')
+        break
+      }
+      try {
+        if (!uninstallService({ home })) {
+          console.error('login service: not removed')
+          process.exit(1)
+        }
+      } catch (e) {
+        console.error(`login service: not removed (${e instanceof Error ? e.message : String(e)})`)
+        process.exit(1)
+      }
+      console.log('login service: uninstalled')
+      break
+    }
+    if (sub === 'status') {
+      console.log(JSON.stringify({
+        platform: process.platform,
+        installed: serviceInstalled(home),
+        file: process.platform === 'darwin'
+          ? launchAgentPath(home)
+          : process.platform === 'linux' ? userUnitPath(home) : null,
+        watcher_running: existsSync(SOCK),
+      }, null, 2))
+      break
+    }
+    console.error('usage: perch service install|uninstall|status')
+    process.exit(1)
+  }
   case 'update': {
     // Pull the latest client into this checkout, then reload what runs from it. The relay is a
     // separate install and updates from its own repository.
@@ -137,6 +191,15 @@ switch (cmd) {
       const plan = planUpdate({ before, after, changed, hasWatcher: existsSync(SOCK) })
       for (const checkpoint of plan.phases) await reportUpdate(checkpoint.phase, checkpoint.percent)
       if (plan.restart && !(await restartWatcher())) await reportUpdate('failed', 100)
+      // Refresh the login service so the pulled checkout is what starts next login. Best effort:
+      // containers and unsupported systems have no session manager, and an update must not fail
+      // over a convenience — the watcher still starts on demand.
+      try {
+        if (installService({ home: osHome() })) console.log('login service: installed')
+        else console.warn('login service: not installed; the watcher still starts on demand')
+      } catch (e) {
+        console.warn(`login service: not installed (${e instanceof Error ? e.message : String(e)})`)
+      }
       console.log('running agent sessions pick up hook changes when restarted')
     } finally {
       lock.release()
@@ -307,7 +370,7 @@ switch (cmd) {
     process.exit(1)
   }
   default:
-    console.error('usage: perch claude|codex|agy [args] | antigravity [install|uninstall] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | status | version | away | home | send <session> <text>')
+    console.error('usage: perch claude|codex|agy [args] | antigravity [install|uninstall] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | service install|uninstall|status | status | version | away | home | send <session> <text>')
     process.exit(1)
 }
 
@@ -721,20 +784,26 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
   process.exit(code)
 }
 
-async function startWatcher(): Promise<boolean> {
-  mkdirSync(HOME, { recursive: true, mode: 0o700 })
-  const log = openSync(`${HOME}/watcher.log`, 'a')
-  spawn(process.execPath, [new URL('./watcher.ts', import.meta.url).pathname], {
-    detached: true, stdio: ['ignore', log, log],
-  }).unref()
+// Wait for a starting watcher to answer on its socket (started detached or by the login service).
+async function waitForWatcher(): Promise<boolean> {
   for (let i = 0; i < 50; i++) {
     await Bun.sleep(100)
     try {
       if ((await fetch('http://perch/status', { unix: SOCK })).ok) return true
     } catch {}
   }
-  console.error(`watcher did not start; see ${HOME}/watcher.log`)
   return false
+}
+
+async function startWatcher(): Promise<boolean> {
+  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  const log = openSync(`${HOME}/watcher.log`, 'a')
+  spawn(process.execPath, [new URL('./watcher.ts', import.meta.url).pathname], {
+    detached: true, stdio: ['ignore', log, log],
+  }).unref()
+  const up = await waitForWatcher()
+  if (!up) console.error(`watcher did not start; see ${HOME}/watcher.log`)
+  return up
 }
 
 async function ensureWatcher(): Promise<boolean> {
@@ -750,9 +819,16 @@ async function restartWatcher({ resetCursorStore = false } = {}) {
   if (status?.pending_approvals) {
     console.error(`${status.pending_approvals} approval(s) waiting: they fall back to the terminal prompt.`)
   }
+  // Stop the detached instance first even when the service is installed: the service cannot start
+  // a second watcher while this one holds the single-instance lock, and the wait below would then
+  // see the old process and report a restart that never happened.
   await stopWatcher()
   if (resetCursorStore) resetCursor()
-  const up = await startWatcher()
+  // The login service owns the process when it is installed: restarting through it keeps the new
+  // watcher supervised (and picks up a pulled checkout on the next launchd/systemd start too).
+  const viaService = restartService({ home: osHome() })
+  const up = viaService ? await waitForWatcher() : await startWatcher()
+  if (!up && viaService) console.error(`watcher did not start; see ${HOME}/watcher.log`)
   if (up) console.log('watcher restarted')
   return up
 }
