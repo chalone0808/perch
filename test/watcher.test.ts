@@ -2365,6 +2365,12 @@ test('a phone start runs perch in a tmux window and correlates by pane pid', asy
   const result = w.spawnSession('claude', '/work', 'ref1', 'hello', 'demo-api')
   expect(windows[0]).toBe('demo-api') // the session name names the window, not the ref
   expect(calls[0][0]).toBe('env')
+  // The pane inherits the tmux server's environment, so the prefix carries the watcher's state
+  // root and PATH before the start-specific values.
+  expect(calls[0]).toContain(`PERCH_HOME=${w.perchHome}`)
+  expect(calls[0]).toContain(`PATH=${process.env.PATH}`)
+  expect(calls[0].indexOf(`PERCH_HOME=${w.perchHome}`))
+    .toBeLessThan(calls[0].indexOf('PERCH_START_REF=ref1'))
   expect(calls[0]).toContain('PERCH_START_REF=ref1')
   expect(calls[0]).toContain('PERCH_START_PROMPT=hello')
   expect(result.pid).toBe(4242)

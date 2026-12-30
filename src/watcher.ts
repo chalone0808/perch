@@ -671,8 +671,13 @@ export class Watcher {
   spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = '', window?: string): StartPty => {
     const perchTs = join(import.meta.dir, 'perch.ts')
     if (this.tmux) {
+      // A tmux pane inherits the server's environment, not the watcher's: carry the state root
+      // (keys-socket correlation) and PATH (agent lookup) the detached launch would have had.
       const command = [
-        'env', `PERCH_START_REF=${ref}`,
+        'env',
+        `PERCH_HOME=${this.perchHome}`,
+        ...(process.env.PATH ? [`PATH=${process.env.PATH}`] : []),
+        `PERCH_START_REF=${ref}`,
         ...(prompt ? [`PERCH_START_PROMPT=${prompt}`] : []),
         process.execPath, perchTs, agent,
       ]
