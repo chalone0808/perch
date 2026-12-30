@@ -21,7 +21,9 @@ export const servicePath = (home: string) =>
 export const launchAgentPath = (home = homedir()) => join(home, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`)
 export const userUnitPath = (home = homedir()) => join(home, '.config', 'systemd', 'user', `${SYSTEMD_UNIT}.service`)
 
-export type Runner = (argv: string[]) => { code: number }
+// `out` is the command's stdout. Liveness checks (launchctl print / systemctl is-active) need it:
+// their exit status alone cannot tell a running service from a loaded but dead one.
+export type Runner = (argv: string[]) => { code: number; out?: string }
 
 export interface ServiceOptions {
   platform?: NodeJS.Platform
@@ -69,9 +71,11 @@ function resolveService(opts: ServiceOptions): ResolvedService {
 }
 
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-// systemd expands a bare % as a specifier; %% is a literal percent. Paths are quoted so a checkout
-// or Bun install under a directory with spaces still parses.
-const systemdQuote = (s: string) => `"${s.replace(/%/g, '%%').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+// systemd expands a bare % as a specifier; %% is a literal percent. Unit values are quoted so a
+// checkout or Bun install under a directory with spaces still parses. WorkingDirectory= takes the
+// rest of the line, so it must stay unquoted (quotes would become part of the path).
+const systemdEscape = (s: string) => s.replace(/%/g, '%%')
+const systemdQuote = (s: string) => `"${systemdEscape(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
 export function servicePlist(opts: {
   label: string; bun: string; script: string; log: string; path: string
@@ -109,7 +113,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${systemdQuote(opts.home)}
+WorkingDirectory=${systemdEscape(opts.home)}
 Environment=${systemdQuote(`HOME=${opts.home}`)}
 Environment=${systemdQuote(`PATH=${opts.path}`)}
 ${opts.perchHome ? `Environment=${systemdQuote(`PERCH_HOME=${opts.perchHome}`)}\n` : ''}ExecStart=${systemdQuote(opts.bun)} ${systemdQuote(opts.script)}
@@ -131,8 +135,8 @@ function writePrivate(path: string, content: string) {
 
 const defaultRunner: Runner = (argv) => {
   try {
-    const res = spawnSync(argv[0], argv.slice(1), { stdio: 'ignore' })
-    return { code: res.status ?? 1 }
+    const res = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    return { code: res.status ?? 1, out: res.stdout ?? '' }
   } catch {
     return { code: 1 }
   }
@@ -141,10 +145,10 @@ const defaultRunner: Runner = (argv) => {
 export function installService(opts: ServiceOptions = {}, run: Runner = defaultRunner): boolean {
   const service = resolveService(opts)
   const stateHome = service.perchHome ?? join(service.home, '.perch')
-  if (serviceDisabled(stateHome)) {
-    if (!opts.force) return false
-    rmSync(serviceMarker(stateHome), { force: true })
-  }
+  if (serviceDisabled(stateHome) && !opts.force) return false
+  // The opt-out marker is cleared only after a successful install: a failed forced install keeps
+  // the user's opt-out in place.
+  let installed = false
   if (service.platform === 'darwin') {
     const file = launchAgentPath(service.home)
     const content = servicePlist({
@@ -154,24 +158,26 @@ export function installService(opts: ServiceOptions = {}, run: Runner = defaultR
     // `perch update` installs on every pull. Reloading an unchanged agent would bounce a healthy
     // watcher and drop the phone connection for nothing, so only re-bootstrap when it is unloaded.
     if (existsSync(file) && readFileSync(file, 'utf8') === content) {
-      if (run(['launchctl', 'print', `gui/${uid(opts)}/${SERVICE_LABEL}`]).code === 0) return true
-      return run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
+      installed = run(['launchctl', 'print', `gui/${uid(opts)}/${SERVICE_LABEL}`]).code === 0
+      if (!installed) installed = run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
+    } else {
+      writePrivate(file, content)
+      run(['launchctl', 'bootout', `gui/${uid(opts)}`, file]) // not loaded yet: failure is expected
+      installed = run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
     }
-    writePrivate(file, content)
-    run(['launchctl', 'bootout', `gui/${uid(opts)}`, file]) // not loaded yet: failure is expected
-    return run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
-  }
-  if (service.platform === 'linux') {
+  } else if (service.platform === 'linux') {
     const file = userUnitPath(service.home)
     const content = systemdUnit({
       bun: service.bun, script: service.script, home: service.home,
       path: service.path, perchHome: service.perchHome,
     })
     if (!existsSync(file) || readFileSync(file, 'utf8') !== content) writePrivate(file, content)
-    if (run(['systemctl', '--user', 'daemon-reload']).code !== 0) return false
-    return run(['systemctl', '--user', 'enable', '--now', SYSTEMD_UNIT]).code === 0
+    if (run(['systemctl', '--user', 'daemon-reload']).code === 0) {
+      installed = run(['systemctl', '--user', 'enable', '--now', SYSTEMD_UNIT]).code === 0
+    }
   }
-  return false
+  if (installed && opts.force) rmSync(serviceMarker(stateHome), { force: true })
+  return installed
 }
 
 function disableService(perchHome: string) {
@@ -184,20 +190,25 @@ export function uninstallService(opts: ServiceOptions = {}, run: Runner = defaul
   const stateHome = service.perchHome ?? join(service.home, '.perch')
   if (service.platform === 'darwin') {
     const file = launchAgentPath(service.home)
-    if (!existsSync(file)) return false
-    run(['launchctl', 'bootout', `gui/${uid(opts)}`, file])
-    rmSync(file, { force: true })
+    const removed = existsSync(file)
+    if (removed) {
+      run(['launchctl', 'bootout', `gui/${uid(opts)}`, file])
+      rmSync(file, { force: true })
+    }
+    // Any explicit uninstall opts out of reinstallation, even when no file was present.
     disableService(stateHome)
-    return true
+    return removed
   }
   if (service.platform === 'linux') {
     const file = userUnitPath(service.home)
-    if (!existsSync(file)) return false
-    run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])
-    rmSync(file, { force: true })
-    run(['systemctl', '--user', 'daemon-reload'])
+    const removed = existsSync(file)
+    if (removed) {
+      run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])
+      rmSync(file, { force: true })
+      run(['systemctl', '--user', 'daemon-reload'])
+    }
     disableService(stateHome)
-    return true
+    return removed
   }
   return false
 }
@@ -217,14 +228,18 @@ export function restartService(opts: ServiceOptions = {}, run: Runner = defaultR
   return false
 }
 
-// Whether the service manager reports the unit loaded and running (not merely installed).
+// Whether the service manager reports the unit loaded AND running. A loaded job whose process died
+// still exits 0 from `launchctl print`; only the pid line proves a live watcher. systemd reports
+// `is-active` for units that are merely activating, so its answer must be exactly "active".
 export function serviceActive(opts: ServiceOptions = {}, run: Runner = defaultRunner): boolean {
   const service = resolveService(opts)
   if (service.platform === 'darwin') {
-    return run(['launchctl', 'print', `gui/${uid(opts)}/${SERVICE_LABEL}`]).code === 0
+    const res = run(['launchctl', 'print', `gui/${uid(opts)}/${SERVICE_LABEL}`])
+    return res.code === 0 && /\bpid = \d+/.test(res.out ?? '')
   }
   if (service.platform === 'linux') {
-    return run(['systemctl', '--user', 'is-active', SYSTEMD_UNIT]).code === 0
+    const res = run(['systemctl', '--user', 'is-active', SYSTEMD_UNIT])
+    return res.code === 0 && (res.out ?? '').trim() === 'active'
   }
   return false
 }

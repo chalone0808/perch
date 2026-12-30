@@ -111,8 +111,11 @@ switch (cmd) {
     const home = osHome()
     if (sub === 'install') {
       // A watcher started before the service existed is not supervised: hand it over after the
-      // agent is installed. With no watcher running, RunAtLoad starts one.
-      const wasRunning = existsSync(SOCK) || existsSync(`${HOME}/watcher.pid`)
+      // agent is installed. With no watcher running, RunAtLoad starts one. A service that is
+      // already active and serving keeps its process; restarting it would only drop the phone.
+      const watcherRunning = existsSync(SOCK)
+      const alreadyManaged = watcherRunning && serviceActive({ home })
+      const wasRunning = watcherRunning || existsSync(`${HOME}/watcher.pid`)
       try {
         if (!installService({ home, force: true })) {
           console.error('login service: not installed')
@@ -123,18 +126,15 @@ switch (cmd) {
         process.exit(1)
       }
       console.log('login service: installed')
-      if (wasRunning && !(await restartWatcher())) process.exit(1)
+      if (wasRunning && !alreadyManaged && !(await restartWatcher())) process.exit(1)
       break
     }
     if (sub === 'uninstall') {
-      if (!serviceInstalled(home)) {
-        console.log('login service: not installed')
-        break
-      }
       try {
         if (!uninstallService({ home })) {
-          console.error('login service: not removed')
-          process.exit(1)
+          // Still an explicit opt-out: updates and restarts leave the service off.
+          console.log('login service: not installed; future updates will not install it')
+          break
         }
       } catch (e) {
         console.error(`login service: not removed (${e instanceof Error ? e.message : String(e)})`)
