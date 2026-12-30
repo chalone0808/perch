@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, type Msg } from '../src/watcher'
+import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, matchTmuxTarget, type Msg } from '../src/watcher'
 import { antigravityAdapter, codexAdapter, resetCodexQueueCache } from '../src/adapters'
 import {
   antigravityConfigPath, antigravitySidecarDir, antigravitySidecarSocket, installAntigravitySidecar,
@@ -2339,6 +2339,33 @@ test('a new session in the same terminal ends the old one and fails its queued m
   expect(out(w).find((m) => m.type === 'delivery_failed').body.ids).toHaveLength(1)
   const old = w.db.query('select keys from sessions where id = ?').get('s1') as any
   expect(old.keys).toBeNull() // nothing more will be typed into the switched terminal
+})
+
+test('status maps a session keys socket to its tmux target', () => {
+  const panes = [
+    { pane: '%1', pid: 100, target: 'perch:0.0' },
+    { pane: '%2', pid: 200, target: 'perch:1.0' },
+  ]
+  expect(matchTmuxTarget('/home/u/.perch/keys/200.sock', panes)).toBe('perch:1.0')
+  expect(matchTmuxTarget('/home/u/.perch/keys/999.sock', panes)).toBeNull()
+  expect(matchTmuxTarget(null, panes)).toBeNull()
+})
+
+test('status adds a tmux target to matching sessions and omits it otherwise', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.tmux = null
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/home/u/.perch/keys/200.sock' })
+  w.sessionStart({ session_id: 's2', cwd: '/x', keys: '/home/u/.perch/keys/999.sock' })
+  const rows = () => w.status().sessions as any[]
+
+  // Without tmux the payload is unchanged: no field, and the keys socket stays internal.
+  expect(rows().find((r) => r.id === 's1')).not.toHaveProperty('tmux')
+  expect(rows().every((r) => !('keys' in r))).toBe(true)
+
+  w.tmux = { listPanes: () => [{ pane: '%2', pid: 200, target: 'perch:1.0' }] } as any
+  expect(rows().find((r) => r.id === 's1').tmux).toBe('perch:1.0')
+  expect(rows().find((r) => r.id === 's2')).not.toHaveProperty('tmux')
+  expect(rows().every((r) => !('keys' in r))).toBe(true)
 })
 
 test('a phone start runs perch in a tmux window and correlates by pane pid', async () => {

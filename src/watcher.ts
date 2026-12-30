@@ -475,6 +475,18 @@ function readTmuxConfig(perchHome: string): TmuxConfig {
   return base
 }
 
+/// The tmux target (`session:window.pane`) running a session's launcher, matched by the launcher
+/// pid in the keys socket name. Null when the session has no launcher socket or no pane runs it.
+export function matchTmuxTarget(
+  keySock: string | null,
+  panes: { pane: string; pid: number; target: string }[],
+): string | null {
+  const m = keySock ? /(\d+)\.sock$/.exec(keySock) : null
+  if (!m) return null
+  const pid = Number(m[1])
+  return panes.find((p) => p.pid === pid)?.target ?? null
+}
+
 type PendingStart = {
   ref: string
   agent: StartAgent
@@ -3867,6 +3879,17 @@ export class Watcher {
   }
 
   status() {
+    // Panes are listed once per request; a session whose launcher runs in tmux reports its target.
+    const panes = this.tmux?.listPanes() ?? []
+    const sessions = (this.db.query(`
+        select s.id, s.cwd, s.updated, s.keys,
+          (select count(*) from inbox i where i.session_id = s.id and i.state = 'queued') queued
+        from sessions s order by s.updated desc`).all() as {
+      id: string; cwd: string | null; updated: string; keys: string | null; queued: number
+    }[]).map(({ keys, ...row }) => {
+      const tmux = panes.length ? matchTmuxTarget(keys, panes) : null
+      return tmux ? { ...row, tmux } : row
+    })
     return {
       version: VERSION,
       protocol: PROTOCOL,
@@ -3874,10 +3897,7 @@ export class Watcher {
       ...(this.machineId ? { machine_id: this.machineId } : {}),
       away: this.away,
       outbox: (this.db.query('select count(*) n from outbox').get() as { n: number }).n,
-      sessions: this.db.query(`
-        select s.id, s.cwd, s.updated,
-          (select count(*) from inbox i where i.session_id = s.id and i.state = 'queued') queued
-        from sessions s order by s.updated desc`).all(),
+      sessions,
       blocked: [...this.blocked],
       pending_approvals: this.perms.size + (this.db.query(
         'select count(*) n from pending_perms where decision is null and expired = 0',
