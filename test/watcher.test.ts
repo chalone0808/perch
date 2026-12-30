@@ -236,6 +236,126 @@ test('detached/phone-started sessions and expired deadlines never reach the comp
   } finally { server.stop(true) }
 })
 
+// A live launcher composer whose reported state the test controls.
+const composerSetup = (initial: 'empty' | 'draft' | 'unknown' = 'empty', initialText = '') => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-composer-'))
+  const keys = join(dir, 'k.sock')
+  const composer = join(dir, 'k.composer.sock')
+  let state: string = initial
+  let text = initialText
+  const clears: { expect?: string }[] = []
+  const server = Bun.serve({
+    unix: composer,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname
+      if (req.method === 'POST' && path === '/composer/clear') {
+        const body = (await req.json().catch(() => ({}))) as { expect?: string }
+        clears.push(body)
+        if (state === 'draft' && body?.expect === text) {
+          state = 'empty'
+          text = ''
+          return Response.json({ perch_composer: 1, ok: true, cleared: true })
+        }
+        return Response.json({ perch_composer: 1, ok: false, status: 'conflict' }, { status: 409 })
+      }
+      if (path === '/composer') {
+        return Response.json({ perch_composer: 1, state, revision: 1, protected: false })
+      }
+      return Response.json({}, { status: 404 })
+    },
+  })
+  const w = new Watcher(':memory:', { home: HOME })
+  const sent: string[] = []
+  w.keyDelay = 0
+  w.flushRetryMs = 20
+  w.commandBusyWaitMs = 100
+  w.composerSettleMs = 50
+  w.keys = async (_sock, data) => (sent.push(data), true)
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys, agent: 'claude' })
+  w.receive(msg('presence', { away: true }, null as any))
+  return {
+    w, sent, server, clears,
+    set: (next: string, draft = '') => { state = next; text = draft },
+  }
+}
+
+test('a queued prompt waits while the composer still shows text', async () => {
+  const { w, sent, server, set } = composerSetup('draft')
+  try {
+    w.receive(msg('prompt', { text: 'Hi' }))
+    await Bun.sleep(80)
+    expect(sent).toEqual([]) // never pasted into a draft the CLI is showing
+    const held = (w.db.query("select state from inbox where session_id = 's1'").get() as { state: string }).state
+    expect(['queued', 'typing']).toContain(held)
+    set('empty')
+    expect(await waitFor(() => sent.includes('\r'))).toBe(true)
+    expect(sent).toEqual([PASTE('Hi'), '\r'])
+    expect(await waitFor(() => out(w).some((m) => m.type === 'delivered'))).toBe(true)
+  } finally { server.stop(true) }
+})
+
+test('a phone command is refused while the composer still shows text', async () => {
+  const { w, sent, server } = composerSetup('draft')
+  try {
+    w.receive(msg('command', { text: '/compact' }))
+    expect(await waitFor(() => out(w).some((m) => m.type === 'command_result'))).toBe(true)
+    const result = out(w).find((m) => m.type === 'command_result')!
+    expect(result.body).toMatchObject({ ok: false, error: 'The laptop input is not empty.' })
+    expect(sent).toEqual([])
+  } finally { server.stop(true) }
+})
+
+test('a phone command and a queued prompt never interleave their keystrokes', async () => {
+  const { w, sent, server } = composerSetup('empty')
+  try {
+    w.receive(msg('command', { text: '/compact' }))
+    w.receive(msg('prompt', { text: 'Hi' }))
+    expect(await waitFor(() => sent.length === 4)).toBe(true)
+    expect(sent).toEqual(['/compact', '\r', PASTE('Hi'), '\r'])
+  } finally { server.stop(true) }
+})
+
+test('a prompt Esc returned to the composer is replaced, not appended to', async () => {
+  const { w, sent, server, clears, set } = composerSetup('empty')
+  try {
+    w.receive(msg('prompt', { text: 'fix the tests' }))
+    expect(await waitFor(() => sent.length === 2)).toBe(true)
+    // Esc before any tool call: Claude Code puts the delivered prompt back into the composer.
+    set('draft', 'fix the tests')
+    w.receive(msg('prompt', { text: 'actually, do Y' }))
+    expect(await waitFor(() => sent.length === 4)).toBe(true)
+    expect(clears).toEqual([{ expect: 'fix the tests' }])
+    expect(sent).toEqual([PASTE('fix the tests'), '\r', PASTE('actually, do Y'), '\r'])
+  } finally { server.stop(true) }
+})
+
+test('a command Esc returned to the composer is replaced by the next prompt', async () => {
+  const { w, sent, server, clears, set } = composerSetup('empty')
+  try {
+    w.receive(msg('command', { text: '/compact' }))
+    expect(await waitFor(() => sent.length === 2)).toBe(true)
+    set('draft', '/compact') // Esc left the running command's text in the composer
+    w.receive(msg('prompt', { text: 'Hello' }))
+    expect(await waitFor(() => sent.length === 4)).toBe(true)
+    expect(clears).toEqual([{ expect: '/compact' }])
+    expect(sent).toEqual(['/compact', '\r', PASTE('Hello'), '\r'])
+  } finally { server.stop(true) }
+})
+
+test('a prompt edited after Esc is left alone and the next message waits', async () => {
+  const { w, sent, server, clears, set } = composerSetup('empty')
+  try {
+    w.receive(msg('prompt', { text: 'fix the tests' }))
+    expect(await waitFor(() => sent.length === 2)).toBe(true)
+    set('draft', 'fix the tests, but keep the API') // edited at the laptop after the Esc
+    w.receive(msg('prompt', { text: 'next' }))
+    await Bun.sleep(120)
+    expect(clears.length).toBeGreaterThan(0)
+    expect(clears.every((c) => c.expect === 'fix the tests')).toBe(true) // tried, refused
+    expect(sent).toEqual([PASTE('fix the tests'), '\r']) // nothing typed over the draft
+  } finally { server.stop(true) }
+})
+
 test('update progress is a transient, machine-scoped outbox message', () => {
   const w = new Watcher(':memory:', { home: HOME })
   w.machine = 'test-machine'
@@ -266,15 +386,19 @@ test('away: a phone message is pasted into the terminal and submitted', async ()
   expect(out(w).map((m) => m.type)).toContain('delivered')
 })
 
-test('home: messages wait, then go out merged in order when switched to away', async () => {
+test('home: messages wait, then go out one by one in order when switched to away', async () => {
   const { w, sent } = typing({ away: false })
-  w.receive(msg('prompt', { text: 'one' }))
-  w.receive(msg('prompt', { text: 'two' }))
+  const one = msg('prompt', { text: 'one' })
+  const two = msg('prompt', { text: 'two' })
+  w.receive(one)
+  w.receive(two)
   await settle()
   expect(sent).toEqual([])
   w.receive(msg('presence', { away: true }, null as any))
   await settle()
-  expect(sent).toEqual([PASTE('one\n\ntwo'), '\r'])
+  // Two phone messages are two prompts, never one combined paste.
+  expect(sent).toEqual([PASTE('one'), '\r', PASTE('two'), '\r'])
+  expect(deliveredIds(w).sort()).toEqual([one.id, two.id].sort())
 })
 
 // A terminal that records into a real transcript file like Claude Code: [take] decides, per Enter,
@@ -1595,16 +1719,16 @@ test('a batch of queued prompts is echoed once per prompt, in order', async () =
   expect(sent).toEqual([])
   expect(out(w).filter((m) => m.type === 'user_prompt')).toEqual([])
 
-  w.receive(msg('presence', { away: true }, null as any)) // one flush takes both
+  w.receive(msg('presence', { away: true }, null as any)) // the queue drains one prompt at a time
   await Bun.sleep(50)
-  expect(sent).toEqual([PASTE('one\n\ntwo'), '\r'])
+  expect(sent).toEqual([PASTE('one'), '\r', PASTE('two'), '\r'])
   const prompts = out(w).filter((m) => m.type === 'user_prompt')
   expect(prompts.map((m) => m.body)).toEqual([
     { cwd: '/x', text: 'one', phone_msg_id: one.id },
     { cwd: '/x', text: 'two', phone_msg_id: two.id },
   ])
   expect(prompts.map((m) => m.to)).toEqual([[KEY_A], [KEY_A]])
-  expect(out(w).filter((m) => m.type === 'delivered')).toHaveLength(1)
+  expect(out(w).filter((m) => m.type === 'delivered').flatMap((m) => m.body.ids)).toEqual([one.id, two.id])
 })
 
 test('background task notifications are notes, not laptop prompts', () => {

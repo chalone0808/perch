@@ -588,6 +588,20 @@ export class Watcher {
   updateDir = join(import.meta.dir, '..')
   key?: string // this machine's public key, once syncing
   keyDelay = 100 // ms between key chunks, so Enter isn't swallowed into a paste
+  // Phone input for one session runs one action at a time: a slash command and a queued prompt
+  // must not interleave their keystrokes in the same composer.
+  private inputChains = new Map<string, Promise<unknown>>()
+  // Queued prompts held back while the composer still shows text are retried on this clock.
+  private flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  flushRetryMs = 1000
+  // The text each session's last phone prompt put in the composer. Esc can return that prompt to
+  // the input; the next phone message may replace it, but only on an exact match in the launcher.
+  private lastPrompt = new Map<string, { text: string; at: number }>()
+  echoTtlMs = 10 * 60_000
+  // A phone command waits this long for a busy composer to clear before failing loudly.
+  commandBusyWaitMs = 2000
+  // Between two queued messages, wait this long for the previous submit to leave the composer.
+  composerSettleMs = 1500
   // the command list last sent per session, so routine hooks don't repeat it
   sentCommands = new Map<string, string>()
   // text typed into a terminal on the phone's behalf; the UserPromptSubmit echo of it is dropped.
@@ -1749,6 +1763,7 @@ export class Watcher {
     this.releaseTerminal(session_id)
     // Protection and tokens belong to the live launcher. They cannot outlive the session.
     this.clearProtection(session_id)
+    this.lastPrompt.delete(session_id)
     for (const [token, record] of this.draftTokens) if (record.session === session_id) this.draftTokens.delete(token)
     this.db.run('update sessions set keys = null, composer = null, ended = 1 where id = ?', [session_id])
     this.expireApprovals(session_id)
@@ -2942,8 +2957,24 @@ export class Watcher {
         if (!this.canType(s)) return this.emit('command_result', s, { ref: m.id, ok: false, error: 'an approval is open on the laptop' })
         const echo = { text, at: Date.now() }
         this.typed.push(echo)
-        return void this.type(s, [text, '\r']).then((ok) => {
+        return void this.serialized(s, async () => {
+          // A running command keeps its text in the composer; typing another one now would append
+          // to it. Replace it only when it is our own restored prompt, wait out a short redraw,
+          // then fail loudly instead of corrupting the input.
+          let busy = await this.composerBusy(s)
+          if (busy) busy = !(await this.clearEcho(s))
+          const until = Date.now() + this.commandBusyWaitMs
+          while (busy && Date.now() < until && this.canType(s)) {
+            await Bun.sleep(100)
+            busy = await this.composerBusy(s)
+          }
+          if (busy) {
+            this.typed.splice(this.typed.indexOf(echo), 1)
+            return this.emit('command_result', s, { ref: m.id, ok: false, error: 'The laptop input is not empty.' })
+          }
+          const ok = await this.type(s, [text, '\r'])
           if (!ok) this.typed.splice(this.typed.indexOf(echo), 1)
+          else this.lastPrompt.set(s, { text, at: Date.now() })
           this.emit('command_result', s, { ref: m.id, ok })
         })
       }
@@ -3347,81 +3378,172 @@ export class Watcher {
     // Desktop apps have no PTY. A supported adapter queues the prompt through the app's own
     // interface instead; unsupported ones still fail visibly.
     if (sessionInfo?.agent_desktop === 1) return this.flushDesktop(session, sessionInfo.agent, sessionInfo.ended === 1)
+    return this.serialized(session, () => this.flushTyped(session))
+  }
+
+  private async flushTyped(session: string) {
     if (!this.canType(session)) return // Home mode or an open dialog: keep waiting
     const rows = this.db.query(`select id, body from inbox where session_id = ? and state = 'queued' order by rowid`).all(session) as { id: string; body: string }[]
     if (!rows.length) return
     const ids = rows.map((r) => r.id)
-    const mark = (state: string) => this.db.run(`update inbox set state = ? where id in (${ids.map(() => '?').join()})`, [state, ...ids])
-    mark('typing') // claim synchronously so a concurrent flush can't type them twice
-    const queued = rows.map((r) => ({ id: r.id, text: JSON.parse(r.body).text }))
-    const text = queued.map((r) => r.text).join('\n\n')
-    const echo = { text, at: Date.now() } // before typing: the prompt hook can fire before type() returns
-    this.typed.push(echo)
-    if (this.typed.length > 20) this.typed.shift()
-    const fail = (error: string) => {
-      this.typed.splice(this.typed.indexOf(echo), 1)
-      mark('failed')
-      this.emit('delivery_failed', session, { ids, error }, this.away)
+    const markRows = (state: string, rowIds: string[]) => {
+      if (!rowIds.length) return
+      this.db.run(`update inbox set state = ? where id in (${rowIds.map(() => '?').join()})`, [state, ...rowIds])
     }
+    markRows('typing', ids) // claim synchronously so a concurrent flush can't type them twice
+    const queued = rows.map((r) => ({ id: r.id, text: JSON.parse(r.body).text as string }))
+    const pending = new Set(ids)
     const sessionRow = this.db.query('select cwd, agent from sessions where id = ?')
       .get(session) as { cwd: string | null; agent: string | null } | null
     // Rows created before the agent column existed have no agent; they are Claude sessions.
     const adapter = getAdapter(sessionRow?.agent) ?? getAdapter('claude')
     const shellPrefixes = adapter?.inlineShellPrefixes ?? []
-    const firstText = typeof queued[0]?.text === 'string' ? queued[0].text.trimStart() : ''
-    const inlineShell = shellPrefixes.some((prefix) => firstText.startsWith(prefix))
-    const typedShell = inlineShell && adapter?.inlineShellAcceptance === 'typed'
     const typedPrompt = adapter?.promptAcceptance === 'typed'
     const hookPrompt = adapter?.promptAcceptance === 'hook'
-    // Keystrokes reaching the terminal don't mean the agent took them (its input may not have had
-    // focus, or the Enter was swallowed). Wait for the agent's transcript or prompt hook; press
-    // Enter once more in case the text sits unsubmitted, then give up loudly. Inline-shell prompts
-    // with no acknowledgment, and adapters explicitly marked `typed`, trust successful typing.
-    const path = this.read.get(session)?.path
-    let from = 0
-    try { if (path) from = statSync(path).size } catch {}
-    if (!(await this.type(session, [paste(text), '\r']))) {
-      // A launcher holding a transferred draft refuses writes. After a watcher restart the map is
-      // empty, so re-adopt the launcher's guard and keep the message queued rather than reporting
-      // a false "session ended" and marking it failed.
-      const state = await this.composerState(session)
-      if (state?.protected) {
-        this.typed.splice(this.typed.indexOf(echo), 1)
-        mark('queued')
-        this.protect(session, 'launcher')
-        return
-      }
-      const row = this.db.query('select keys, agent_desktop, ended from sessions where id = ?').get(session) as { keys: string | null; agent_desktop: number; ended: number } | null
-      return fail(row && row.ended === 0 && row.keys === null && row.agent_desktop === 1
-        ? 'desktop session does not accept typed prompts'
-        : 'session ended')
-    }
-    const acceptSession = hookPrompt ? session : undefined
-    if (!typedPrompt && !typedShell && (path || acceptSession)
-      && !(await this.accepted(path, from, text, shellPrefixes, acceptSession))) {
-      await this.type(session, ['\r'])
-      if (!(await this.accepted(path, from, text, shellPrefixes, acceptSession))) return fail('not taken')
-    }
-    // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the prompt
-    // up from here. The source inbox id lets the sending phone drop the echo of its own bubble.
-    // Only phones that advertise that dedupe get the echo: an older app would render it as a
-    // second "typed at the computer" bubble, and nobody can open the seal if no phone can dedupe.
+    // Only phones that advertise the echo dedupe get a typed prompt back: an older app would render
+    // it as a second "typed at the computer" bubble, and nobody could open the seal.
     const capable = (this.phones() ?? []).filter((p) => p.phone_echo === 1 || p.phone_echo === true)
-    if (capable.length) {
-      const cwd = (this.db.query('select cwd from sessions where id = ?').get(session) as { cwd: string | null } | null)?.cwd ?? null
-      const to = capable.map((p) => p.pubkey)
-      for (const r of queued) {
-        if (typeof r.text === 'string' && r.text) {
-          this.emit('user_prompt', session, { cwd, text: r.text, phone_msg_id: r.id }, false, to)
+    const to = capable.map((p) => p.pubkey)
+    const cwd = sessionRow?.cwd ?? null
+    const fail = (error: string, echo?: { text: string; at: number }) => {
+      if (echo) {
+        const i = this.typed.indexOf(echo)
+        if (i >= 0) this.typed.splice(i, 1)
+      }
+      const failed = [...pending]
+      pending.clear()
+      markRows('failed', failed)
+      this.emit('delivery_failed', session, { ids: failed, error }, this.away)
+    }
+    // Each phone message is its own prompt: paste, Enter, confirm the agent took it, then the
+    // next. The agent's own queue keeps them in order while a turn runs.
+    const justTyped = new Set<string>()
+    for (const row of queued) {
+      // Re-check before every message. Text this flush just typed is never cleared: the CLI may
+      // not have taken the Enter yet, and waiting is the only safe move. Text from an earlier
+      // message (Esc returned it to the composer) may be replaced once the launcher confirms it.
+      if (await this.composerBusy(session)) {
+        let empty = await this.clearEcho(session, justTyped)
+        const until = Date.now() + this.composerSettleMs
+        while (!empty && Date.now() < until) {
+          await Bun.sleep(50)
+          empty = !(await this.composerBusy(session))
+        }
+        if (!empty) {
+          markRows('queued', [...pending])
+          pending.clear()
+          return this.scheduleFlush(session)
         }
       }
+      const text = typeof row.text === 'string' ? row.text : String(row.text ?? '')
+      const echo = { text, at: Date.now() } // before typing: the prompt hook can fire before type() returns
+      this.typed.push(echo)
+      if (this.typed.length > 20) this.typed.shift()
+      const typedShell = shellPrefixes.some((prefix) => text.trimStart().startsWith(prefix)) &&
+        adapter?.inlineShellAcceptance === 'typed'
+      const path = this.read.get(session)?.path
+      let from = 0
+      try { if (path) from = statSync(path).size } catch {}
+      if (!(await this.type(session, [paste(text), '\r']))) {
+        // A launcher holding a transferred draft refuses writes. After a watcher restart the map
+        // is empty, so re-adopt the launcher's guard and keep the message queued rather than
+        // reporting a false "session ended" and marking it failed.
+        const state = await this.composerState(session)
+        if (state?.protected) {
+          this.typed.splice(this.typed.indexOf(echo), 1)
+          markRows('queued', [...pending])
+          pending.clear()
+          this.protect(session, 'launcher')
+          return
+        }
+        const sessionKeys = this.db.query('select keys, agent_desktop, ended from sessions where id = ?').get(session) as
+          { keys: string | null; agent_desktop: number; ended: number } | null
+        return fail(sessionKeys && sessionKeys.ended === 0 && sessionKeys.keys === null && sessionKeys.agent_desktop === 1
+          ? 'desktop session does not accept typed prompts'
+          : 'session ended', echo)
+      }
+      // Esc can return this paste to the composer before the agent works; remember it so the next
+      // phone message can replace it (the launcher compares the exact text). Text from this flush
+      // is excluded from that replacement until the next flush: its Enter may still be in flight.
+      const pasted = text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+      this.lastPrompt.set(session, { text: pasted, at: Date.now() })
+      justTyped.add(pasted)
+      const acceptSession = hookPrompt ? session : undefined
+      // Keystrokes reaching the terminal don't mean the agent took them (its input may not have
+      // had focus, or the Enter was swallowed). Wait for the agent's transcript or prompt hook;
+      // press Enter once more in case the text sits unsubmitted, then give up loudly. Inline-shell
+      // prompts with no acknowledgment, and adapters explicitly marked `typed`, trust the typing.
+      if (!typedPrompt && !typedShell && (path || acceptSession)
+        && !(await this.accepted(path, from, text, shellPrefixes, acceptSession))) {
+        await this.type(session, ['\r'])
+        if (!(await this.accepted(path, from, text, shellPrefixes, acceptSession))) return fail('not taken', echo)
+      }
+      // Claude Code's UserPromptSubmit echo of this text is dropped by `typed`, so report the
+      // prompt up from here. The source inbox id lets the sending phone drop its own echo.
+      if (capable.length && text) {
+        this.emit('user_prompt', session, { cwd, text, phone_msg_id: row.id }, false, to)
+      }
+      markRows('delivered', [row.id])
+      pending.delete(row.id)
+      this.emit('delivered', session, { ids: [row.id] })
+      if (typedShell || typedPrompt) {
+        const ti = this.typed.indexOf(echo)
+        if (ti >= 0) this.typed.splice(ti, 1) // no prompt hook will arrive to consume it
+      }
     }
-    mark('delivered')
-    if (typedShell || typedPrompt) {
-      const ti = this.typed.indexOf(echo)
-      if (ti >= 0) this.typed.splice(ti, 1) // no prompt hook will arrive to consume it
+  }
+
+  /// Runs phone input for one session one action at a time. The composer check and the write it
+  /// guards have to be a single step: a slash command and a queued prompt that both saw an empty
+  /// composer must not then type into each other.
+  private serialized<T>(session: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.inputChains.get(session) ?? Promise.resolve()
+    const run = prev.then(fn, fn)
+    const tail = run.then(() => undefined, () => undefined)
+    this.inputChains.set(session, tail)
+    void tail.then(() => { if (this.inputChains.get(session) === tail) this.inputChains.delete(session) })
+    return run
+  }
+
+  /// Whether the launcher shows, or cannot rule out, text in the composer. A session without a
+  /// live composer socket keeps the older blind typing behavior (there is nothing to observe).
+  private async composerBusy(session: string): Promise<boolean> {
+    if (!this.composerSocket(session)) return false
+    const state = await this.composerState(session)
+    if (!state) return false // launcher gone or predates the composer protocol
+    return state.state !== 'empty'
+  }
+
+  /// Replaces a prompt that Esc returned to the composer. The launcher clears only an exact match
+  /// of the text this session's last phone prompt typed, so an edited or foreign draft is safe.
+  /// `exclude` holds text this flush typed itself: its Enter may not have been processed yet.
+  private async clearEcho(session: string, exclude?: Set<string>): Promise<boolean> {
+    const last = this.lastPrompt.get(session)
+    if (!last) return false
+    if (exclude?.has(last.text)) return false
+    if (Date.now() - last.at > this.echoTtlMs) {
+      this.lastPrompt.delete(session)
+      return false
     }
-    this.emit('delivered', session, { ids })
+    const sock = this.composerSocket(session)
+    if (!sock) return false
+    const out = await this.composerPost(sock, '/composer/clear', { expect: last.text })
+    if (out?.ok === true && out?.cleared === true) {
+      this.lastPrompt.delete(session)
+      return true
+    }
+    return false
+  }
+
+  /// Looks again soon; the queued rows stay queued until the composer is proven empty.
+  private scheduleFlush(session: string) {
+    if (this.flushTimers.has(session)) return
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(session)
+      void this.flush(session)
+    }, this.flushRetryMs)
+    timer.unref?.()
+    this.flushTimers.set(session, timer)
   }
 
   /// Commits an inbox transition and its outbox acknowledgments in one SQLite transaction, so a

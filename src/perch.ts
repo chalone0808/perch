@@ -604,6 +604,34 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
     })
   }
 
+  // Esc before the agent does any work puts the submitted prompt back into the composer. The
+  // phone message that typed it may safely be replaced by the next phone message, but only while
+  // the composer still holds exactly that text: an edited or foreign draft is never touched.
+  const clearEcho = (body: Record<string, unknown>) => withLock(async () => {
+    const expect = typeof body.expect === 'string' ? body.expect : ''
+    if (!expect) return marked({ ok: false, status: 'unavailable', reason: 'The request is missing its text.' }, 400)
+    const read = currentRead()
+    if (read.state === 'empty') return marked({ ok: true, cleared: true }) // already clear
+    if (read.state !== 'draft') return marked({ ok: false, status: 'unavailable', reason: read.reason })
+    if (read.text !== expect) {
+      return marked({ ok: false, status: 'conflict', reason: 'The laptop input is not the expected message.' }, 409)
+    }
+    term.write('\x0c') // the agent's clear-input key; a wrong layout fails the readback below
+    // Prove the composer is empty again instead of trusting the key.
+    let stable = 0
+    let previous = -1
+    const until = Date.now() + 2000
+    while (Date.now() < until) {
+      await Bun.sleep(40)
+      const next = currentRead()
+      if (next.state === 'empty' && next.revision === previous) stable++
+      else stable = 0
+      previous = next.state === 'empty' ? next.revision : -1
+      if (stable >= 2) return marked({ ok: true, cleared: true })
+    }
+    return marked({ ok: false, status: 'uncertain', reason: 'The laptop did not clear its input.' })
+  })
+
   const keys = Bun.serve({
     unix: keysSock,
     fetch: async (req) => {
@@ -645,6 +673,11 @@ async function launchWithAdapter(adapter: AgentAdapter, cmdArgs: string[]) {
             const body = await readBody(req)
             if (!body) return marked({ ok: false, status: 'unavailable', reason: 'The request body is invalid.' }, 400)
             return transfer(body)
+          }
+          if (req.method === 'POST' && path === '/composer/clear') {
+            const body = await readBody(req)
+            if (!body) return marked({ ok: false, status: 'unavailable', reason: 'The request body is invalid.' }, 400)
+            return clearEcho(body)
           }
           return marked({ ok: false, status: 'unavailable', reason: 'Unknown composer operation.' }, 404)
         },
