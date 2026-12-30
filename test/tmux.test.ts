@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -10,6 +10,23 @@ import {
 function executable(dir: string, name = 'tmux'): string {
   const path = join(dir, name)
   writeFileSync(path, '#!/bin/sh\n')
+  chmodSync(path, 0o755)
+  return path
+}
+
+// A fake tmux binary: records the arguments it receives and fakes has-session/new-session.
+function tmuxStub(dir: string, hasSession: boolean, createOk = true): string {
+  const path = join(dir, 'tmux')
+  writeFileSync(path, [
+    '#!/bin/sh',
+    `echo "$*" >> "${join(dir, 'calls')}"`,
+    `if [ "$1" = "has-session" ]; then exit ${hasSession ? 0 : 1}; fi`,
+    createOk
+      ? 'if [ "$1" = "new-session" ]; then echo "%7"; fi'
+      : 'if [ "$1" = "new-session" ]; then exit 1; fi',
+    'exit 0',
+    '',
+  ].join('\n'))
   chmodSync(path, 0o755)
   return path
 }
@@ -85,6 +102,33 @@ test('resolveTmux ignores non-executable files and directories', () => {
 
 test('resolveTmux returns null when no usable tmux exists', () => {
   expect(resolveTmux({ PATH: '' }, [])).toBeNull()
+})
+
+test('ensureSession returns the created window pane and reuses an existing session', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const command = ['env', 'PERCH_START_REF=r1', '/usr/bin/bun', '/x/perch.ts', 'claude']
+    const created = new Tmux(tmuxStub(dir, false), {})
+    expect(created.ensureSession('/work', 'demo', command)).toBe('%7')
+    const calls = readFileSync(join(dir, 'calls'), 'utf8')
+    expect(calls).toContain('has-session -t perch')
+    expect(calls).toContain('new-session -d -s perch -n demo -c /work -P -F #{pane_id}')
+    expect(calls).toContain('set-option -t perch destroy-unattached off')
+
+    writeFileSync(join(dir, 'calls'), '')
+    const existing = new Tmux(tmuxStub(dir, true), {})
+    expect(existing.ensureSession('/work', 'demo', command)).toBeNull()
+    // An existing session is left alone: no second window and no option rewrite.
+    expect(readFileSync(join(dir, 'calls'), 'utf8')).toBe('has-session -t perch\n')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('ensureSession returns null when creating the session fails', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-tmux-'))
+  try {
+    const t = new Tmux(tmuxStub(dir, false, false), {})
+    expect(t.ensureSession('/work', 'demo', ['/bin/true'])).toBeNull()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('Tmux.run reports a missing binary instead of throwing', () => {

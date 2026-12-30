@@ -70,12 +70,17 @@ export class Tmux {
     return this.run([...serverArgs(this.cfg), 'has-session', '-t', sessionName(this.cfg)]).code === 0
   }
 
-  ensureSession(cwd: string, window: string, command: string[]): void {
-    if (this.hasSession()) return
-    this.run(newSessionArgs(this.cfg, window, cwd, command))
+  /// Creates the detached session when it is missing and returns the pane id of its first window
+  /// (which runs `command`); null when the session already existed or the create failed.
+  ensureSession(cwd: string, window: string, command: string[]): string | null {
+    if (this.hasSession()) return null
+    const r = this.run(newSessionArgs(this.cfg, window, cwd, command))
     // A user config may destroy detached sessions; a Perch session must survive until its last
     // window closes.
     this.run([...serverArgs(this.cfg), 'set-option', '-t', sessionName(this.cfg), 'destroy-unattached', 'off'])
+    if (r.code !== 0) return null
+    const pane = r.out.trim()
+    return /^%\d+$/.test(pane) ? pane : null
   }
 
   newWindow(cwd: string, window: string, command: string[]): string | null {

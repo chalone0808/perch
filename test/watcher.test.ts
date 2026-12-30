@@ -2368,6 +2368,33 @@ test('a phone start runs perch in a tmux window and correlates by pane pid', asy
   expect(result.keysSock).toBe(join(w.perchHome, 'keys', '4242.sock'))
 })
 
+test('a cold tmux start reuses the session window instead of launching twice', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))
+  try {
+    const commands: string[][] = []
+    w.tmux = {
+      hasSession: () => false,
+      ensureSession: (_cwd: string, _window: string, command: string[]) => {
+        commands.push(command)
+        return '%1'
+      },
+      newWindow: () => { throw new Error('a second window must not be opened') },
+      panePid: (pane: string) => (pane === '%1' ? 4243 : null),
+      killPane: () => {},
+      listPanes: () => [],
+    } as any
+    // An inert agent keeps the failure mode (a fallback detached launch) side-effect free.
+    const result = w.spawnSession('inert' as any, cwd, 'ref3', 'hi')
+    expect(commands).toHaveLength(1)
+    expect(commands[0]).toContain('PERCH_START_PROMPT=hi')
+    expect(result.pid).toBe(4243)
+    expect(result.keysSock).toBe(join(w.perchHome, 'keys', '4243.sock'))
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
 test('a missing tmux falls back to the detached launcher', () => {
   const w = new Watcher(':memory:', { home: HOME })
   const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))

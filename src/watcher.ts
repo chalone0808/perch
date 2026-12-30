@@ -677,8 +677,9 @@ export class Watcher {
       ]
       const window = windowName(ref)
       try {
-        this.tmux.ensureSession(cwd, window, command)
-        const pane = this.tmux.newWindow(cwd, window, command)
+        // A newly created session's first window already runs the launcher; reuse its pane
+        // instead of starting a second agent in a second window.
+        const pane = this.tmux.ensureSession(cwd, window, command) ?? this.tmux.newWindow(cwd, window, command)
         const pid = pane ? this.tmux.panePid(pane) : null
         if (pane && pid) {
           return {
