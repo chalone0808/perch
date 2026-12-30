@@ -144,7 +144,7 @@ switch (cmd) {
     break
   }
   case 'status':
-    console.log(JSON.stringify(await call('/status'), null, 2))
+    console.log(JSON.stringify(await call('/status?tmux=1'), null, 2))
     break
   case 'version': {
     let local = await callOrNull('/version')

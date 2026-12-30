@@ -3878,17 +3878,18 @@ export class Watcher {
       (clean(c.text).startsWith(needle) || needle.startsWith(clean(c.text))))
   }
 
-  status() {
-    // Panes are listed once per request; a session whose launcher runs in tmux reports its target.
-    const panes = this.tmux?.listPanes() ?? []
+  status({ tmux = false }: { tmux?: boolean } = {}) {
+    // The tmux targets are opt-in: listing panes is a synchronous tmux spawn, and the hook
+    // liveness path calls /status far too often to pay for it.
+    const panes = tmux ? (this.tmux?.listPanes() ?? []) : []
     const sessions = (this.db.query(`
         select s.id, s.cwd, s.updated, s.keys,
           (select count(*) from inbox i where i.session_id = s.id and i.state = 'queued') queued
         from sessions s order by s.updated desc`).all() as {
       id: string; cwd: string | null; updated: string; keys: string | null; queued: number
     }[]).map(({ keys, ...row }) => {
-      const tmux = panes.length ? matchTmuxTarget(keys, panes) : null
-      return tmux ? { ...row, tmux } : row
+      const target = matchTmuxTarget(keys, panes)
+      return target ? { ...row, tmux: target } : row
     })
     return {
       version: VERSION,
@@ -4906,10 +4907,11 @@ export function serve(w: Watcher, unix = SOCK) {
     unix,
     idleTimeout: 0, // waiters long-poll for hours
     async fetch(req) {
-      const path = new URL(req.url).pathname
+      const url = new URL(req.url)
+      const path = url.pathname
       if (req.method === 'GET' && path === '/version')
         return json({ name: 'perch', version: VERSION, protocol: PROTOCOL, machine: w.machine ?? hostname(), pid: process.pid })
-      if (req.method === 'GET' && path === '/status') return json(w.status())
+      if (req.method === 'GET' && path === '/status') return json(w.status({ tmux: url.searchParams.get('tmux') === '1' }))
       if (req.method === 'GET' && path === '/direct/devices') {
         return json({
           devices: w.localPhones().map((p) => ({

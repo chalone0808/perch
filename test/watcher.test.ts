@@ -2356,7 +2356,7 @@ test('status adds a tmux target to matching sessions and omits it otherwise', ()
   w.tmux = null
   w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/home/u/.perch/keys/200.sock' })
   w.sessionStart({ session_id: 's2', cwd: '/x', keys: '/home/u/.perch/keys/999.sock' })
-  const rows = () => w.status().sessions as any[]
+  const rows = () => w.status({ tmux: true }).sessions as any[]
 
   // Without tmux the payload is unchanged: no field, and the keys socket stays internal.
   expect(rows().find((r) => r.id === 's1')).not.toHaveProperty('tmux')
@@ -2366,6 +2366,61 @@ test('status adds a tmux target to matching sessions and omits it otherwise', ()
   expect(rows().find((r) => r.id === 's1').tmux).toBe('perch:1.0')
   expect(rows().find((r) => r.id === 's2')).not.toHaveProperty('tmux')
   expect(rows().every((r) => !('keys' in r))).toBe(true)
+})
+
+test('status lists tmux panes only when the caller opts in', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  let calls = 0
+  w.tmux = {
+    listPanes: () => {
+      calls++
+      return [{ pane: '%2', pid: 200, target: 'perch:1.0' }]
+    },
+  } as any
+  w.sessionStart({ session_id: 's1', cwd: '/x', keys: '/home/u/.perch/keys/200.sock' })
+
+  // The default payload (the hook liveness path) must never spawn tmux.
+  expect((w.status().sessions as any[]).find((r) => r.id === 's1')).not.toHaveProperty('tmux')
+  expect(calls).toBe(0)
+
+  // The route enriches only when the caller asks for it.
+  const sock = join(mkdtempSync(join(tmpdir(), 'perch-status-')), 'watcher.sock')
+  const server = serve(w, sock)
+  try {
+    const plain = await (await fetch('http://perch/status', { unix: sock })).json() as any
+    expect(plain.sessions.find((r: any) => r.id === 's1')).not.toHaveProperty('tmux')
+    expect(calls).toBe(0)
+    const rich = await (await fetch('http://perch/status?tmux=1', { unix: sock })).json() as any
+    expect(rich.sessions.find((r: any) => r.id === 's1').tmux).toBe('perch:1.0')
+    expect(calls).toBe(1)
+  } finally { server.stop(true) }
+})
+
+test('perch status asks the watcher for tmux targets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-cli-status-'))
+  const seen: string[] = []
+  const server = Bun.serve({
+    unix: join(dir, 'watcher.sock'),
+    fetch(req) {
+      const url = new URL(req.url)
+      seen.push(`${url.pathname}${url.search}`)
+      return Response.json({ ok: true })
+    },
+  })
+  try {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, '..', 'src', 'perch.ts'), 'status'], {
+      env: { ...process.env, PERCH_HOME: dir },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [code, stdout] = await Promise.all([p.exited, new Response(p.stdout).text()])
+    expect(code).toBe(0)
+    expect(seen).toEqual(['/status?tmux=1'])
+    expect(JSON.parse(stdout)).toEqual({ ok: true })
+  } finally {
+    server.stop(true)
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('a phone start runs perch in a tmux window and correlates by pane pid', async () => {
