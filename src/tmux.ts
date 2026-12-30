@@ -1,0 +1,85 @@
+import { existsSync } from 'node:fs'
+
+export type TmuxConfig = { socket?: string; session?: string }
+export const DEFAULT_TMUX_SESSION = 'perch'
+
+/// Resolve the tmux binary without assuming launchd's minimal PATH.
+export function resolveTmux(env: Record<string, string | undefined> = process.env): string | null {
+  const explicit = env.PERCH_TMUX
+  if (explicit && existsSync(explicit)) return explicit
+  for (const dir of (env.PATH ?? '').split(':')) {
+    if (!dir) continue
+    const p = `${dir}/tmux`
+    if (existsSync(p)) return p
+  }
+  for (const p of ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux']) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+export const serverArgs = (cfg: TmuxConfig): string[] => (cfg.socket ? ['-L', cfg.socket] : [])
+export const sessionName = (cfg: TmuxConfig): string => cfg.session?.trim() || DEFAULT_TMUX_SESSION
+export const windowName = (name: string): string =>
+  name.replace(/[\x00-\x1f\x7f:]/g, '_').slice(0, 64) || 'session'
+
+export function newSessionArgs(cfg: TmuxConfig, window: string, cwd: string, command: string[]): string[] {
+  return [...serverArgs(cfg), 'new-session', '-d', '-s', sessionName(cfg), '-n', window,
+    '-c', cwd, '-P', '-F', '#{pane_id}', ...command]
+}
+export function newWindowArgs(cfg: TmuxConfig, window: string, cwd: string, command: string[]): string[] {
+  return [...serverArgs(cfg), 'new-window', '-d', '-t', sessionName(cfg), '-n', window,
+    '-c', cwd, '-P', '-F', '#{pane_id}', ...command]
+}
+export const panePidArgs = (cfg: TmuxConfig, pane: string): string[] =>
+  [...serverArgs(cfg), 'display-message', '-p', '-t', pane, '#{pane_pid}']
+export const killPaneArgs = (cfg: TmuxConfig, pane: string): string[] =>
+  [...serverArgs(cfg), 'kill-pane', '-t', pane]
+export const listPanesArgs = (cfg: TmuxConfig): string[] =>
+  [...serverArgs(cfg), 'list-panes', '-a', '-F',
+    '#{pane_id} #{pane_pid} #{session_name}:#{window_index}.#{pane_index}']
+
+export class Tmux {
+  constructor(readonly bin: string, readonly cfg: TmuxConfig = {}) {}
+
+  run(args: string[]): { code: number; out: string; err: string } {
+    const p = Bun.spawnSync([this.bin, ...args], { stdout: 'pipe', stderr: 'pipe' })
+    return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() }
+  }
+
+  hasSession(): boolean {
+    return this.run([...serverArgs(this.cfg), 'has-session', '-t', sessionName(this.cfg)]).code === 0
+  }
+
+  ensureSession(cwd: string, window: string, command: string[]): void {
+    if (this.hasSession()) return
+    this.run(newSessionArgs(this.cfg, window, cwd, command))
+    // A user config may destroy detached sessions; a Perch session must survive until its last
+    // window closes.
+    this.run([...serverArgs(this.cfg), 'set-option', '-t', sessionName(this.cfg), 'destroy-unattached', 'off'])
+  }
+
+  newWindow(cwd: string, window: string, command: string[]): string | null {
+    const r = this.run(newWindowArgs(this.cfg, window, cwd, command))
+    if (r.code !== 0) return null
+    const pane = r.out.trim()
+    return /^%\d+$/.test(pane) ? pane : null
+  }
+
+  panePid(pane: string): number | null {
+    const r = this.run(panePidArgs(this.cfg, pane))
+    const pid = Number(r.out.trim())
+    return r.code === 0 && Number.isInteger(pid) && pid > 0 ? pid : null
+  }
+
+  killPane(pane: string): void { this.run(killPaneArgs(this.cfg, pane)) }
+
+  listPanes(): { pane: string; pid: number; target: string }[] {
+    const r = this.run(listPanesArgs(this.cfg))
+    if (r.code !== 0) return []
+    return r.out.split('\n').flatMap((line) => {
+      const m = /^(%\d+) (\d+) (\S+)$/.exec(line.trim())
+      return m ? [{ pane: m[1], pid: Number(m[2]), target: m[3] }] : []
+    })
+  }
+}
