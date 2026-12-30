@@ -106,7 +106,12 @@ test('PERCH_HOME is omitted when the perch home is the default', () => {
 })
 
 test('the service PATH finds agents, tmux and the system tools', () => {
-  expect(servicePath('/Users/u')).toBe('/opt/homebrew/bin:/usr/local/bin:/Users/u/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+  expect(servicePath('/Users/u', '/opt/homebrew/bin/bun')).toBe(
+    '/opt/homebrew/bin:/usr/local/bin:/Users/u/.local/bin:/Users/u/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+  )
+  // The bun that runs the service may live outside the usual prefixes; its own directory must
+  // still be on the PATH agents inherit.
+  expect(servicePath('/Users/u', '/Users/u/tools/bun')).toContain('/Users/u/tools')
 })
 
 test('installService writes a private launch agent and bootstraps it', () => {
@@ -117,7 +122,7 @@ test('installService writes a private launch agent and bootstraps it', () => {
   const plist = readFileSync(file, 'utf8')
   expect(plist).toContain('<string>/opt/homebrew/bin/bun</string>')
   expect(plist).toContain(join(h, 'app', 'src', 'watcher.ts'))
-  expect(plist).toContain(servicePath(h))
+  expect(plist).toContain(servicePath(h, '/opt/homebrew/bin/bun'))
   expect(statSync(file).mode & 0o777).toBe(0o600)
   expect(calls).toEqual([
     ['launchctl', 'bootout', 'gui/501', file],
@@ -132,10 +137,24 @@ test('a failed bootout is ignored: bootstrap is what installs the agent', () => 
   expect(calls.map((argv) => argv[1])).toEqual(['bootout', 'bootstrap'])
 })
 
-test('a failed bootstrap reports the install as failed', () => {
+test('a failed first bootstrap reports the install as failed without retrying', () => {
   const h = home()
-  const { run } = recorder((argv) => argv[1] === 'bootstrap')
+  const { calls, run } = recorder((argv) => argv[1] === 'bootstrap')
   expect(installService(mac(h), run)).toBe(false)
+  // Nothing was booted out, so there is no lock-release race to wait for.
+  expect(calls.filter((argv) => argv[1] === 'bootstrap')).toHaveLength(1)
+})
+
+test('a content-changed reinstall retries bootstrap while launchd releases the old job', () => {
+  const h = home()
+  installService(mac(h), recorder().run)
+  const file = launchAgentPath(h)
+  writeFileSync(file, 'old content')
+  let attempts = 0
+  const { calls, run } = recorder((argv) => argv[1] === 'bootstrap' && ++attempts < 3)
+  expect(installService(mac(h, { retryDelayMs: 0 }), run)).toBe(true)
+  expect(calls.filter((argv) => argv[1] === 'bootstrap')).toHaveLength(3)
+  expect(readFileSync(file, 'utf8')).toContain('<key>RunAtLoad</key>')
 })
 
 test('an unchanged loaded agent is left running', () => {
@@ -365,4 +384,49 @@ test('perch service status reports installed, active and managed', async () => {
   expect(status.active).toBe(true)
   expect(status.managed).toBe(true)
   expect(status.watcher_running).toBe(true)
+})
+
+test('perch service install re-checks the service before skipping the handover restart', async () => {
+  const h = home()
+  const bin = join(h, 'bin')
+  const perchHome = join(h, '.perch')
+  const calls = join(h, 'calls')
+  const sock = join(perchHome, 'watcher.sock')
+  const plist = launchAgentPath(h)
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(perchHome, { recursive: true })
+  // Before the install launchd (pretend) reports a live job; once the new plist exists the
+  // content-changed reinstall has bounced it and no pid is reported until it is restarted.
+  writeFileSync(join(bin, 'launchctl'), [
+    '#!/bin/sh',
+    `echo "$*" >> "${calls}"`,
+    'if [ "$1" = "print" ]; then',
+    `  if [ -f "${plist}" ]; then exit 1; fi`,
+    '  printf "\\tpid = 4242\\n"',
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n'))
+  chmodSync(join(bin, 'launchctl'), 0o755)
+  // A watcher is already serving on the socket.
+  const server = Bun.serve({ unix: sock, fetch: () => Response.json({ ok: true }) })
+  try {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, '..', 'src', 'perch.ts'), 'service', 'install'], {
+      env: { ...process.env, HOME: h, PERCH_HOME: perchHome, PATH: `${bin}:/usr/bin:/bin` },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [code, text, err] = await Promise.all([
+      proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    ])
+    expect(err).toBe('')
+    expect(code).toBe(0)
+    expect(text).toContain('login service: installed')
+    // The pre-install state said "managed"; the install replaced the job, so the post-install
+    // check must hand the running watcher over instead of skipping the restart.
+    expect(readFileSync(calls, 'utf8')).toContain('kickstart')
+    expect(text).toContain('watcher restarted')
+  } finally {
+    server.stop(true)
+  }
 })

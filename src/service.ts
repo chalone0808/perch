@@ -14,9 +14,22 @@ export const SYSTEMD_UNIT = 'perch'
 const REPO_ROOT = join(import.meta.dir, '..')
 
 // launchd starts agents with a minimal PATH and systemd --user does not inherit the shell's.
-// Agents and tmux usually live in these locations, so the service must see them too.
-export const servicePath = (home: string) =>
-  `/opt/homebrew/bin:/usr/local/bin:${join(home, '.local', 'bin')}:/usr/bin:/bin:/usr/sbin:/sbin`
+// Agents and tmux usually live in these locations, so the service must see them too. The Bun that
+// runs the service contributes its own directory (a user-local Bun is often elsewhere), and the
+// two common Bun install locations are covered explicitly.
+export const servicePath = (home: string, bunPath = process.execPath) =>
+  [
+    dirname(bunPath),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.local', 'bin'),
+    join(home, '.bun', 'bin'),
+    '/home/linuxbrew/.linuxbrew/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ].filter((p, i, all) => all.indexOf(p) === i).join(':')
 
 export const launchAgentPath = (home = homedir()) => join(home, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`)
 export const userUnitPath = (home = homedir()) => join(home, '.config', 'systemd', 'user', `${SYSTEMD_UNIT}.service`)
@@ -37,6 +50,8 @@ export interface ServiceOptions {
   perchHome?: string | null
   // `perch service install` after an explicit uninstall: clear the opt-out marker and reinstall.
   force?: boolean
+  // Delay between bootstrap attempts after a content-changed reinstall. 0 in tests.
+  retryDelayMs?: number
 }
 
 interface ResolvedService {
@@ -59,14 +74,15 @@ export const serviceDisabled = (perchHome: string) => existsSync(serviceMarker(p
 function resolveService(opts: ServiceOptions): ResolvedService {
   const home = opts.home ?? homedir()
   const perchHome = opts.perchHome === undefined ? (process.env.PERCH_HOME?.trim() || null) : (opts.perchHome || null)
+  const bun = opts.bun ?? process.execPath
   return {
     platform: opts.platform ?? process.platform,
     home,
     perchHome,
-    bun: opts.bun ?? process.execPath,
+    bun,
     script: opts.script ?? join(REPO_ROOT, 'src', 'watcher.ts'),
     log: opts.log ?? join(perchHome ?? join(home, '.perch'), 'watcher.log'),
-    path: opts.path ?? servicePath(home),
+    path: opts.path ?? servicePath(home, bun),
   }
 }
 
@@ -142,6 +158,21 @@ const defaultRunner: Runner = (argv) => {
   }
 }
 
+// launchd releases a booted-out job's lock a moment after `bootout` returns. A content-changed
+// reinstall that bootstraps too early fails with an I/O error and would leave the watcher
+// unsupervised, so retry for about a second before giving up.
+const BOOTSTRAP_ATTEMPTS = 4
+const BOOTSTRAP_RETRY_MS = 400
+function bootstrapWithRetry(opts: ServiceOptions, file: string, run: Runner): boolean {
+  for (let attempt = 1; attempt <= BOOTSTRAP_ATTEMPTS; attempt++) {
+    if (run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0) return true
+    if (attempt === BOOTSTRAP_ATTEMPTS) return false
+    const delay = opts.retryDelayMs ?? BOOTSTRAP_RETRY_MS
+    if (delay > 0) Bun.sleepSync(delay)
+  }
+  return false
+}
+
 export function installService(opts: ServiceOptions = {}, run: Runner = defaultRunner): boolean {
   const service = resolveService(opts)
   const stateHome = service.perchHome ?? join(service.home, '.perch')
@@ -161,9 +192,14 @@ export function installService(opts: ServiceOptions = {}, run: Runner = defaultR
       installed = run(['launchctl', 'print', `gui/${uid(opts)}/${SERVICE_LABEL}`]).code === 0
       if (!installed) installed = run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
     } else {
+      // Replacing an existing agent means the old job was (probably) loaded; a first install has
+      // nothing to race, so it bootstraps once and fails fast.
+      const replacing = existsSync(file)
       writePrivate(file, content)
       run(['launchctl', 'bootout', `gui/${uid(opts)}`, file]) // not loaded yet: failure is expected
-      installed = run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
+      installed = replacing
+        ? bootstrapWithRetry(opts, file, run)
+        : run(['launchctl', 'bootstrap', `gui/${uid(opts)}`, file]).code === 0
     }
   } else if (service.platform === 'linux') {
     const file = userUnitPath(service.home)

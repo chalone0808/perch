@@ -111,11 +111,8 @@ switch (cmd) {
     const home = osHome()
     if (sub === 'install') {
       // A watcher started before the service existed is not supervised: hand it over after the
-      // agent is installed. With no watcher running, RunAtLoad starts one. A service that is
-      // already active and serving keeps its process; restarting it would only drop the phone.
-      const watcherRunning = existsSync(SOCK)
-      const alreadyManaged = watcherRunning && serviceActive({ home })
-      const wasRunning = watcherRunning || existsSync(`${HOME}/watcher.pid`)
+      // agent is installed. With no watcher running, RunAtLoad starts one.
+      const wasRunning = existsSync(SOCK) || existsSync(`${HOME}/watcher.pid`)
       try {
         if (!installService({ home, force: true })) {
           console.error('login service: not installed')
@@ -126,7 +123,13 @@ switch (cmd) {
         process.exit(1)
       }
       console.log('login service: installed')
-      if (wasRunning && !alreadyManaged && !(await restartWatcher())) process.exit(1)
+      // The install may have started or bounced the job (a content-changed reinstall bootouts the
+      // old one), so decide the handover from the state after it: skip the restart only when the
+      // service is active and a watcher is actually answering. A service that is already active
+      // and serving keeps its process; restarting it would only drop the phone.
+      if (wasRunning && !(serviceActive({ home }) && (await callOrNull('/status')))) {
+        if (!(await restartWatcher())) process.exit(1)
+      }
       break
     }
     if (sub === 'uninstall') {
