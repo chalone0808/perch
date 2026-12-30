@@ -903,6 +903,14 @@ EOF
   chmod 0755 "$PREFIX/bin/perch"
   add_path "$PREFIX/bin"
 
+  say "Login service"
+  if "$BUN" "$PREFIX/perch.ts" service install; then
+    printf 'The watcher starts at login.\n'
+  else
+    todo 'The login service could not be installed; the watcher still starts on demand.'
+    todo 'Run this later to start it at login: perch service install'
+  fi
+
   if [ -n "$SERVER" ] && [ -n "$CODE" ]; then
     "$BUN" "$PREFIX/perch.ts" pair "$SERVER" "$CODE"
   else
