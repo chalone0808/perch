@@ -166,6 +166,13 @@ export function readTexts(path: string, offset: number): { texts: string[]; offs
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
+/// A process's start time (`ps` lstart), stable for the process's whole lifetime and different
+/// when a pid has been reused. Null when the pid is gone.
+export function processStartTime(pid: number): string | null {
+  const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
+  return out.status === 0 && typeof out.stdout === 'string' ? out.stdout.trim() : null
+}
+
 /// An agent app's own model request — the ChatGPT app's suggested next user message, for example.
 /// It arrives through UserPromptSubmit like a typed prompt but is not one: it must never become a
 /// user bubble, a session card, or (via its Stop hook) an agent reply.
@@ -1206,6 +1213,19 @@ export class Watcher {
         values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, null, ?, ?, ?, ?, ?, ?, ?)`,
       [session_id, cwd, keys, composer, new Date().toISOString(), agentName, agentDesktop ? 1 : 0, anchorPid, anchorStarted, phoneOwned, announced ? 1 : 0, canReceive, existing?.last_turn_id ?? null, existing?.auto_approve ?? 0, agentDesktop ? existing?.manual_owner ?? null : null, existing?.context ?? null],
     )
+    // A CLI launcher has no hook-provided app anchor. The keys socket is named after the launcher
+    // pid, so record that process's start time: a reused pid after a reboot must not look alive.
+    // A hook anchor (desktop apps) is always kept as-is.
+    if (!anchor) {
+      const keyPid = keys ? Number(/(\d+)\.sock$/.exec(keys)?.[1]) : NaN
+      if (Number.isInteger(keyPid)) {
+        const started = processStartTime(keyPid)
+        if (started && (anchorPid !== keyPid || anchorStarted !== started)) {
+          this.db.run('update sessions set anchor_pid = ?, anchor_started = ? where id = ?',
+            [keyPid, started, session_id])
+        }
+      }
+    }
     if (announced) {
       this.emitSessionStart(session_id, agentDesktop ? existing?.manual_owner : null, {
         cwd, machine: this.machine ?? hostname(), agent: agentName, agent_desktop: agentDesktop,
@@ -1734,17 +1754,27 @@ export class Watcher {
   // or another conversation started later in the same terminal (`/resume` before this version).
   // Both would otherwise linger as stale (often empty) sessions on the phone.
   reconcile() {
-    const alive = (sock: string) => {
+    const alive = (sock: string, row: { anchor_pid: number | null; anchor_started: string | null }) => {
       if (!existsSync(sock)) return false
       const m = /(\d+)\.sock$/.exec(sock) // `perch claude` names its key socket after its pid
       if (!m) return true
-      try { process.kill(Number(m[1]), 0); return true } catch { return false }
+      const pid = Number(m[1])
+      // The recorded start time tells a reboot or a reused pid apart from the original launcher.
+      // Rows without a matching anchor fall back to the pid probe.
+      if (row.anchor_pid === pid && row.anchor_started) return processStartTime(pid) === row.anchor_started
+      try { process.kill(pid, 0); return true } catch { return false }
     }
-    const rows = this.db.query(`select id, keys from sessions where keys is not null order by updated`).all() as { id: string; keys: string }[]
+    const rows = this.db.query(`select id, keys, anchor_pid, anchor_started from sessions where keys is not null order by updated`)
+      .all() as { id: string; keys: string; anchor_pid: number | null; anchor_started: string | null }[]
     const current = new Map<string, string>()
-    for (const r of rows) if (alive(r.keys)) current.set(r.keys, r.id) // last start in a terminal wins
+    const live = new Map<string, boolean>() // one process probe per row, not one per pass
     for (const r of rows) {
-      if (!alive(r.keys)) this.end(r.id, 'launcher_gone')
+      const ok = alive(r.keys, r)
+      live.set(r.id, ok)
+      if (ok) current.set(r.keys, r.id) // last start in a terminal wins
+    }
+    for (const r of rows) {
+      if (!live.get(r.id)) this.end(r.id, 'launcher_gone')
       else if (current.get(r.keys) !== r.id) this.end(r.id, 'replaced')
     }
     const cutoff = new Date(Date.now() - this.desktopCleanupMs).toISOString()
@@ -1773,10 +1803,7 @@ export class Watcher {
   }
 
   /// PID plus process start time, so a reused PID is not mistaken for the desktop app.
-  anchorAlive = (pid: number, started: string): boolean => {
-    const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' })
-    return out.status === 0 && out.stdout.trim() === started.trim()
-  }
+  anchorAlive = (pid: number, started: string): boolean => processStartTime(pid) === started.trim()
 
   /// The executable behind a live anchor, or null when the process is gone. Tests stub this.
   anchorApp = (pid: number): string | null => {
@@ -1828,9 +1855,25 @@ export class Watcher {
     return true
   }
 
+  /// A launcher's keys/composer socket is stale only when its process is gone, or its pid now
+  /// belongs to a process with a different start time. A live launcher's socket is kept even when
+  /// this session ends: `/resume` switches session ids in the same terminal and keeps using it.
+  private launcherSocketStale(sock: string, row: { anchor_pid: number | null; anchor_started: string | null }): boolean {
+    const m = /(\d+)(?:\.composer)?\.sock$/.exec(sock)
+    if (!m) return false
+    const pid = Number(m[1])
+    const started = processStartTime(pid)
+    if (started === null) return true
+    return row.anchor_pid === pid && !!row.anchor_started && started !== row.anchor_started
+  }
+
   // The conversation ended or was replaced. Deliveries for it fail visibly.
   end(session_id: string, reason: string) {
-    const row = this.db.query('select ended, announced from sessions where id = ?').get(session_id) as { ended: number; announced: number } | null
+    const row = this.db.query('select ended, announced, keys, composer, anchor_pid, anchor_started from sessions where id = ?')
+      .get(session_id) as {
+        ended: number; announced: number; keys: string | null; composer: string | null
+        anchor_pid: number | null; anchor_started: string | null
+      } | null
     if (row && row.ended === 1) return // already ended
     this.generatedTurns.delete(session_id)
     this.clearLatePoll(session_id)
@@ -1845,6 +1888,13 @@ export class Watcher {
     this.lastPrompt.delete(session_id)
     for (const [token, record] of this.draftTokens) if (record.session === session_id) this.draftTokens.delete(token)
     this.db.run('update sessions set keys = null, composer = null, ended = 1 where id = ?', [session_id])
+    // Clean up a dead launcher's sockets; a live one owns them (and removes them itself on exit).
+    // Only the watcher's own keys directory is ever touched.
+    for (const p of [row?.keys, row?.composer]) {
+      if (row && p && p.startsWith(join(this.perchHome, 'keys', '')) && this.launcherSocketStale(p, row)) {
+        try { rmSync(p, { force: true }) } catch {}
+      }
+    }
     this.expireApprovals(session_id)
     const queued = this.db.query(`select id from inbox where session_id = ? and state = 'queued'`).all(session_id) as { id: string }[]
     if (queued.length) {

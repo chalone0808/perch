@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { Watcher, discoverCommands, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, matchTmuxTarget, type Msg } from '../src/watcher'
+import { Watcher, discoverCommands, processStartTime, readTexts, retryDelay, serve, toDecision, toolSummary, taskNote, transcriptTook, matchTmuxTarget, type Msg } from '../src/watcher'
 import { antigravityAdapter, codexAdapter, resetCodexQueueCache } from '../src/adapters'
 import {
   antigravityConfigPath, antigravitySidecarDir, antigravitySidecarSocket, installAntigravitySidecar,
@@ -2515,6 +2515,175 @@ test('startup reconcile ends dead sessions and old sessions sharing a live termi
   w.reconcile()
   expect(out(w).filter((m) => m.type === 'session_end').map((m) => m.session_id).sort()).toEqual(['dead', 'old'])
   expect((w.db.query('select keys from sessions where id = ?').get('new') as any).keys).toBe(live)
+})
+
+// A launcher keys socket is named after the launcher pid. Tests use this process's own pid (and
+// its real lstart) for live cases, and a pid beyond any real one for dead ones.
+const deadPid = 2_147_483_646
+const anchorRow = (w: Watcher, id: string) =>
+  w.db.query('select ended, anchor_pid, anchor_started from sessions where id = ?').get(id) as
+    { ended: number; anchor_pid: number | null; anchor_started: string | null }
+
+test('a CLI session records its launcher process start time as the anchor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    const keys = join(dir, `${process.pid}.sock`)
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    expect(anchorRow(w, 's1')).toMatchObject({
+      anchor_pid: process.pid,
+      anchor_started: processStartTime(process.pid),
+    })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('reconcile keeps a CLI session whose anchor start time still matches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    const keys = join(dir, `${process.pid}.sock`)
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    w.db.run('update sessions set anchor_pid = ?, anchor_started = ? where id = ?',
+      [process.pid, processStartTime(process.pid), 's1'])
+    w.reconcile()
+    expect(anchorRow(w, 's1').ended).toBe(0)
+    expect(out(w).map((m) => m.type)).not.toContain('session_end')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a CLI session with a stale pid anchor is ended on reconcile', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    // The pid is this live test process, so kill(pid, 0) alone would call the row alive; only the
+    // recorded lstart shows the socket belonged to a process that once had the same pid.
+    const keys = join(dir, `${process.pid}.sock`)
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    w.db.run("update sessions set anchor_pid = ?, anchor_started = 'Mon Jan  1 00:00:00 2001' where id = 's1'",
+      [process.pid])
+    w.reconcile()
+    expect(anchorRow(w, 's1').ended).toBe(1)
+    expect(out(w).find((m) => m.type === 'session_end')?.body).toMatchObject({ reason: 'launcher_gone' })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('reconcile ends a CLI session whose socket is gone even when its pid is alive', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    const keys = join(dir, `${process.pid}.sock`) // never written
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    expect(anchorRow(w, 's1').anchor_pid).toBe(process.pid)
+    w.reconcile()
+    expect(anchorRow(w, 's1').ended).toBe(1)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('reconcile falls back to the pid check when a row has no matching anchor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    const deadKeys = join(dir, `${deadPid}.sock`)
+    const liveKeys = join(dir, `${process.pid}.sock`)
+    writeFileSync(deadKeys, '')
+    writeFileSync(liveKeys, '')
+    const w = new Watcher(':memory:', { home: HOME })
+    w.sessionStart({ session_id: 'dead', cwd: '/x', keys: deadKeys })
+    w.sessionStart({ session_id: 'live', cwd: '/x', keys: liveKeys })
+    // One row's anchor names a different pid; the other has no anchor at all.
+    w.db.run("update sessions set anchor_pid = 123, anchor_started = 'Mon Jan  1 00:00:00 2001' where id = 'dead'")
+    w.db.run('update sessions set anchor_pid = null, anchor_started = null where id = ?', ['live'])
+    w.reconcile()
+    expect(anchorRow(w, 'dead').ended).toBe(1)
+    expect(anchorRow(w, 'live').ended).toBe(0)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a hook-provided anchor is not replaced by a launcher pid anchor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-anchor-'))
+  try {
+    const keys = join(dir, `${process.pid}.sock`)
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: HOME })
+    // Desktop anchors come from the hook's app walk and must win over the launcher socket pid.
+    w.sessionStart({
+      session_id: 'desk', cwd: '/x', keys, agent: 'codex', agent_desktop: true,
+      anchor: { pid: 4242, started: 'Sun Dec 20 01:00:00 2026' },
+    })
+    expect(anchorRow(w, 'desk')).toMatchObject({
+      anchor_pid: 4242,
+      anchor_started: 'Sun Dec 20 01:00:00 2026',
+    })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('ending a session removes a dead launcher\'s keys and composer sockets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-clean-'))
+  try {
+    const keys = join(dir, 'keys', `${deadPid}.sock`)
+    const composer = join(dir, 'keys', `${deadPid}.composer.sock`)
+    mkdirSync(dirname(keys))
+    writeFileSync(keys, '')
+    writeFileSync(composer, '')
+    const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    expect((w.db.query('select composer from sessions where id = ?').get('s1') as { composer: string | null }).composer)
+      .toBe(composer)
+    w.end('s1', 'test')
+    expect(existsSync(keys)).toBe(false)
+    expect(existsSync(composer)).toBe(false)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('ending a replaced session keeps a live launcher\'s sockets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-clean-'))
+  try {
+    // `/resume` in a `perch claude` terminal: the same live launcher socket now serves a new
+    // session id. Ending the old row must not unlink the socket the terminal still uses.
+    const keys = join(dir, 'keys', `${process.pid}.sock`)
+    const composer = join(dir, 'keys', `${process.pid}.composer.sock`)
+    mkdirSync(dirname(keys))
+    writeFileSync(keys, '')
+    writeFileSync(composer, '')
+    const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+    w.sessionStart({ session_id: 'old', cwd: '/x', keys })
+    w.sessionStart({ session_id: 'new', cwd: '/x', keys })
+    expect((w.db.query('select ended from sessions where id = ?').get('old') as { ended: number }).ended).toBe(1)
+    expect(existsSync(keys)).toBe(true)
+    expect(existsSync(composer)).toBe(true)
+    expect((w.db.query('select keys from sessions where id = ?').get('new') as any).keys).toBe(keys)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('ending a session removes sockets whose pid now belongs to a different process', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-clean-'))
+  try {
+    // The pid is live, but its recorded start time proves the socket came from an earlier process
+    // that once had this pid, so the socket is stale and may be removed.
+    const keys = join(dir, 'keys', `${process.pid}.sock`)
+    mkdirSync(dirname(keys))
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    w.db.run("update sessions set anchor_started = 'Mon Jan  1 00:00:00 2001' where id = 's1'")
+    w.end('s1', 'launcher_gone')
+    expect(existsSync(keys)).toBe(false)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('ending a session never removes a socket outside the Perch keys directory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perch-clean-'))
+  try {
+    const keys = join(dir, 'outside', `${process.pid}.sock`)
+    mkdirSync(dirname(keys))
+    writeFileSync(keys, '')
+    const w = new Watcher(':memory:', { home: dir, perchHome: dir })
+    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
+    w.end('s1', 'test')
+    expect(existsSync(keys)).toBe(true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('SessionEnd ends the session; an ended session ignores a repeated end', () => {
