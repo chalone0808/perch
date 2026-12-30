@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   SERVICE_LABEL, launchAgentPath, userUnitPath, servicePath,
   servicePlist, systemdUnit, installService, uninstallService, restartService, serviceInstalled,
+  serviceActive, serviceDisabled,
   type Runner,
 } from '../src/service'
 
@@ -57,7 +58,7 @@ test('launch agent carries paths and env', () => {
 
 test('systemd unit carries the command and restart policy', () => {
   const unit = systemdUnit({ bun: '/usr/bin/bun', script: '/home/u/.perch/app/src/watcher.ts', home: '/home/u', path: '/usr/bin:/home/u/.local/bin' })
-  expect(unit).toContain('ExecStart=/usr/bin/bun /home/u/.perch/app/src/watcher.ts')
+  expect(unit).toContain('ExecStart="/usr/bin/bun" "/home/u/.perch/app/src/watcher.ts"')
   expect(unit).toContain('Restart=on-failure')
   expect(unit).toContain('WantedBy=default.target')
 })
@@ -72,9 +73,21 @@ test('both service definitions carry HOME and PERCH_HOME, and escape XML', () =>
   expect(plist).toContain('/x/a&amp;b&lt;c&gt;/watcher.ts')
 
   const unit = systemdUnit({ bun: '/usr/bin/bun', script: '/x/watcher.ts', home: '/home/u', path: '/usr/bin:/bin', perchHome: '/home/u/state' })
-  expect(unit).toContain('Environment=HOME=/home/u')
-  expect(unit).toContain('Environment=PERCH_HOME=/home/u/state')
-  expect(unit).toContain('WorkingDirectory=/home/u')
+  expect(unit).toContain('Environment="HOME=/home/u"')
+  expect(unit).toContain('Environment="PERCH_HOME=/home/u/state"')
+  expect(unit).toContain('WorkingDirectory="/home/u"')
+})
+
+test('systemd unit quotes paths with spaces and escapes specifiers', () => {
+  const unit = systemdUnit({
+    bun: '/opt/my bun/bin/bun',
+    script: '/home/u a/100% repo/src/watcher.ts',
+    home: '/home/u a',
+    path: '/usr/bin:/home/u a/.local/bin',
+  })
+  expect(unit).toContain('ExecStart="/opt/my bun/bin/bun" "/home/u a/100%% repo/src/watcher.ts"')
+  expect(unit).toContain('WorkingDirectory="/home/u a"')
+  expect(unit).toContain('Environment="PATH=/usr/bin:/home/u a/.local/bin"')
 })
 
 test('PERCH_HOME is omitted when the perch home is the default', () => {
@@ -143,7 +156,7 @@ test('installService writes a private systemd unit and enables it', () => {
   expect(installService(linux(h), run)).toBe(true)
   const file = userUnitPath(h)
   const unit = readFileSync(file, 'utf8')
-  expect(unit).toContain(`ExecStart=/usr/local/bin/bun ${join(h, 'app', 'src', 'watcher.ts')}`)
+  expect(unit).toContain(`ExecStart="/usr/local/bin/bun" "${join(h, 'app', 'src', 'watcher.ts')}"`)
   expect(statSync(file).mode & 0o777).toBe(0o600)
   expect(calls).toEqual([
     ['systemctl', '--user', 'daemon-reload'],
@@ -195,6 +208,37 @@ test('uninstallService does nothing when no launch agent is installed', () => {
   const { calls, run } = recorder()
   expect(uninstallService(mac(h), run)).toBe(false)
   expect(calls).toEqual([])
+  expect(serviceDisabled(join(h, '.perch'))).toBe(false)
+})
+
+test('uninstallService leaves an opt-out marker in the perch home', () => {
+  const h = home()
+  installService(mac(h), recorder().run)
+  expect(uninstallService(mac(h), recorder().run)).toBe(true)
+  const marker = join(h, '.perch', 'service-disabled')
+  expect(existsSync(marker)).toBe(true)
+  expect(statSync(marker).mode & 0o777).toBe(0o600)
+  expect(serviceDisabled(join(h, '.perch'))).toBe(true)
+})
+
+test('installService ignores the opt-out marker without force', () => {
+  const h = home()
+  mkdirSync(join(h, '.perch'), { recursive: true })
+  writeFileSync(join(h, '.perch', 'service-disabled'), '')
+  const { calls, run } = recorder()
+  expect(installService(mac(h), run)).toBe(false)
+  expect(calls).toEqual([])
+  expect(existsSync(launchAgentPath(h))).toBe(false)
+})
+
+test('installService with force clears the opt-out marker and installs', () => {
+  const h = home()
+  mkdirSync(join(h, '.perch'), { recursive: true })
+  writeFileSync(join(h, '.perch', 'service-disabled'), '')
+  const { run } = recorder()
+  expect(installService(mac(h, { force: true }), run)).toBe(true)
+  expect(serviceDisabled(join(h, '.perch'))).toBe(false)
+  expect(existsSync(launchAgentPath(h))).toBe(true)
 })
 
 test('uninstallService disables and removes the systemd unit', () => {
@@ -238,6 +282,28 @@ test('restartService restarts the systemd unit', () => {
   const { calls, run } = recorder()
   expect(restartService(linux(h), run)).toBe(true)
   expect(calls).toEqual([['systemctl', '--user', 'restart', 'perch']])
+})
+
+test('serviceActive asks launchd about the agent', () => {
+  const h = home()
+  const { calls, run } = recorder()
+  expect(serviceActive(mac(h), run)).toBe(true)
+  expect(calls).toEqual([['launchctl', 'print', `gui/501/${SERVICE_LABEL}`]])
+  expect(serviceActive(mac(h), recorder(() => true).run)).toBe(false)
+})
+
+test('serviceActive asks systemd about the unit', () => {
+  const h = home()
+  const { calls, run } = recorder()
+  expect(serviceActive(linux(h), run)).toBe(true)
+  expect(calls).toEqual([['systemctl', '--user', 'is-active', 'perch']])
+  expect(serviceActive(linux(h), recorder(() => true).run)).toBe(false)
+})
+
+test('serviceActive is false on unsupported platforms without running a command', () => {
+  const { calls, run } = recorder()
+  expect(serviceActive({ platform: 'win32', home: home() }, run)).toBe(false)
+  expect(calls).toEqual([])
 })
 
 test('serviceInstalled only reports the home it is given', () => {
