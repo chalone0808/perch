@@ -2673,16 +2673,29 @@ test('ending a session removes sockets whose pid now belongs to a different proc
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('ending a session never removes a socket outside the Perch keys directory', () => {
+test('ending a session never removes a stale socket outside the Perch keys directory', () => {
   const dir = mkdtempSync(join(tmpdir(), 'perch-clean-'))
   try {
-    const keys = join(dir, 'outside', `${process.pid}.sock`)
-    mkdirSync(dirname(keys))
-    writeFileSync(keys, '')
+    // Both sockets are stale (their launcher pid is gone), so only the exact-directory check
+    // keeps them; the sibling `keys-other` directory would pass a plain path-prefix comparison.
+    const outside = join(dir, 'outside', `${deadPid}.sock`)
+    const siblingKeys = join(dir, 'keys-other', `${deadPid}.sock`)
+    const siblingComposer = join(dir, 'keys-other', `${deadPid}.composer.sock`)
+    mkdirSync(dirname(outside))
+    mkdirSync(dirname(siblingKeys))
+    writeFileSync(outside, '')
+    writeFileSync(siblingKeys, '')
+    writeFileSync(siblingComposer, '')
     const w = new Watcher(':memory:', { home: dir, perchHome: dir })
-    w.sessionStart({ session_id: 's1', cwd: '/x', keys })
-    w.end('s1', 'test')
-    expect(existsSync(keys)).toBe(true)
+    w.sessionStart({ session_id: 'outside', cwd: '/x', keys: outside })
+    w.sessionStart({ session_id: 'sibling', cwd: '/x', keys: siblingKeys })
+    expect((w.db.query('select composer from sessions where id = ?').get('sibling') as { composer: string | null }).composer)
+      .toBe(siblingComposer)
+    w.end('outside', 'launcher_gone')
+    w.end('sibling', 'launcher_gone')
+    expect(existsSync(outside)).toBe(true)
+    expect(existsSync(siblingKeys)).toBe(true)
+    expect(existsSync(siblingComposer)).toBe(true)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

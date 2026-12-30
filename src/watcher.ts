@@ -1889,9 +1889,11 @@ export class Watcher {
     for (const [token, record] of this.draftTokens) if (record.session === session_id) this.draftTokens.delete(token)
     this.db.run('update sessions set keys = null, composer = null, ended = 1 where id = ?', [session_id])
     // Clean up a dead launcher's sockets; a live one owns them (and removes them itself on exit).
-    // Only the watcher's own keys directory is ever touched.
+    // Only files directly in the watcher's own keys directory are ever touched: a path prefix
+    // would also match a sibling like <perchHome>/keys-other.
+    const keysDir = join(this.perchHome, 'keys')
     for (const p of [row?.keys, row?.composer]) {
-      if (row && p && p.startsWith(join(this.perchHome, 'keys', '')) && this.launcherSocketStale(p, row)) {
+      if (row && p && dirname(p) === keysDir && this.launcherSocketStale(p, row)) {
         try { rmSync(p, { force: true }) } catch {}
       }
     }
