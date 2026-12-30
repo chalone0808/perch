@@ -128,6 +128,40 @@ A phone-started session stays connected while you are home, so the phone can
 type into it without pressing `perch away`, and it can be ended from
 **Chat Details → End Session**.
 
+## Sessions in tmux
+
+A session started from the phone runs `perch <agent>` in a window of a tmux
+session named `perch` on the default tmux server. Laptop-started sessions are
+unchanged: they stay in whatever terminal or tmux session you launched them in.
+
+```sh
+tmux attach -t perch
+tmux select-window -t perch:<name>
+```
+
+Each window is named after the session. Moving a pane is safe: the launcher and
+the phone connection follow the process, not its position.
+
+```sh
+tmux move-pane -s perch:<name> -t <session>:<window>
+tmux join-pane -s perch:<name> -t <session>
+tmux break-pane -s perch:<name>
+```
+
+`perch status` adds a `tmux` target (`session:window.pane`) to each session
+whose launcher pane it can find. Closing the pane ends the session, like
+**Chat Details → End Session** on the phone.
+
+The session name and server socket can be changed in `~/.perch/tmux.json`
+(`{"session": "perch", "socket": "perch"}`) or with `PERCH_TMUX_SESSION` and
+`PERCH_TMUX_SOCKET` in the watcher's environment; restart the watcher
+(`perch restart`) after editing the file, and pass `-L <socket>` to tmux when
+a socket is set.
+
+tmux is optional. Without it, or if a window cannot be created, a phone start
+falls back to a detached launcher that logs to `~/.perch/logs/start-<ref>.log`;
+everything except tmux visibility works the same.
+
 ## Client
 
 Install on every computer that runs a supported agent.
