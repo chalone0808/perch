@@ -664,10 +664,11 @@ export class Watcher {
   private transientBodies = new Map<string, unknown>()
   // Phone starts run in a tmux window when tmux is available; injectable so tests can stub it.
   tmux: Tmux | null = null
-  /// Starts a `perch <agent>` launcher in a tmux window, falling back to a detached process when
-  /// tmux is absent or the window cannot be created. The launcher owns the PTY, keys socket, and
-  /// screen bridge; it survives a watcher restart.
-  spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = ''): StartPty => {
+  /// Starts a `perch <agent>` launcher in a tmux window named after the validated session (or
+  /// the start ref), falling back to a detached process when tmux is absent or the window cannot
+  /// be created. The launcher owns the PTY, keys socket, and screen bridge; it survives a watcher
+  /// restart.
+  spawnSession = (agent: StartAgent, cwd: string, ref: string, prompt = '', window?: string): StartPty => {
     const perchTs = join(import.meta.dir, 'perch.ts')
     if (this.tmux) {
       const command = [
@@ -675,11 +676,11 @@ export class Watcher {
         ...(prompt ? [`PERCH_START_PROMPT=${prompt}`] : []),
         process.execPath, perchTs, agent,
       ]
-      const window = windowName(ref)
+      const windowLabel = windowName(window ?? ref)
       try {
         // A newly created session's first window already runs the launcher; reuse its pane
         // instead of starting a second agent in a second window.
-        const pane = this.tmux.ensureSession(cwd, window, command) ?? this.tmux.newWindow(cwd, window, command)
+        const pane = this.tmux.ensureSession(cwd, windowLabel, command) ?? this.tmux.newWindow(cwd, windowLabel, command)
         const pid = pane ? this.tmux.panePid(pane) : null
         if (pane && pid) {
           return {
@@ -2598,7 +2599,7 @@ export class Watcher {
 
     let pty: StartPty
     try {
-      pty = this.spawnSession(agent as StartAgent, cwd, ref, prompt)
+      pty = this.spawnSession(agent as StartAgent, cwd, ref, prompt, name)
     } catch (e) {
       return fail(`Could not start ${agent}: ${e instanceof Error ? e.message : String(e)}`)
     }

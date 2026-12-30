@@ -2344,12 +2344,14 @@ test('a new session in the same terminal ends the old one and fails its queued m
 test('a phone start runs perch in a tmux window and correlates by pane pid', async () => {
   const w = new Watcher(':memory:', { home: HOME })
   const calls: string[][] = []
+  const windows: string[] = []
   const panes = new Map<string, number>()
   let nextPane = 1
   w.tmux = {
     hasSession: () => true,
     ensureSession: () => {},
-    newWindow: (_cwd: string, _window: string, command: string[]) => {
+    newWindow: (_cwd: string, window: string, command: string[]) => {
+      windows.push(window)
       calls.push(command)
       const pane = `%${nextPane}`
       panes.set(pane, 4242)
@@ -2360,7 +2362,8 @@ test('a phone start runs perch in a tmux window and correlates by pane pid', asy
     killPane: () => {},
     listPanes: () => [],
   } as any
-  const result = w.spawnSession('claude', '/work', 'ref1', 'hello')
+  const result = w.spawnSession('claude', '/work', 'ref1', 'hello', 'demo-api')
+  expect(windows[0]).toBe('demo-api') // the session name names the window, not the ref
   expect(calls[0][0]).toBe('env')
   expect(calls[0]).toContain('PERCH_START_REF=ref1')
   expect(calls[0]).toContain('PERCH_START_PROMPT=hello')
@@ -2373,9 +2376,11 @@ test('a cold tmux start reuses the session window instead of launching twice', (
   const cwd = mkdtempSync(join(tmpdir(), 'perch-start-'))
   try {
     const commands: string[][] = []
+    const windows: string[] = []
     w.tmux = {
       hasSession: () => false,
-      ensureSession: (_cwd: string, _window: string, command: string[]) => {
+      ensureSession: (_cwd: string, window: string, command: string[]) => {
+        windows.push(window)
         commands.push(command)
         return '%1'
       },
@@ -2386,6 +2391,7 @@ test('a cold tmux start reuses the session window instead of launching twice', (
     } as any
     // An inert agent keeps the failure mode (a fallback detached launch) side-effect free.
     const result = w.spawnSession('inert' as any, cwd, 'ref3', 'hi')
+    expect(windows).toEqual(['ref3']) // without a session name the ref names the window
     expect(commands).toHaveLength(1)
     expect(commands[0]).toContain('PERCH_START_PROMPT=hi')
     expect(result.pid).toBe(4243)

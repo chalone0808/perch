@@ -143,9 +143,9 @@ describe('watcher start/end flow', () => {
     try {
       writeStartConfig(home, { enabled: true, root, agents: {} })
       const w = new Watcher(':memory:', { home, env: {} })
-      let captured: { agent: string; cwd: string; ref: string; prompt: string } | null = null
-      w.spawnSession = (agent, cwd, ref, prompt = '') => {
-        captured = { agent, cwd, ref, prompt }
+      let captured: { agent: string; cwd: string; ref: string; prompt: string; window?: string } | null = null
+      w.spawnSession = (agent, cwd, ref, prompt = '', window) => {
+        captured = { agent, cwd, ref, prompt, window }
         return { pid: 5555, keysSock: join(home, 'keys', '5555.sock'), kill() {}, alive: () => true }
       }
       w.receive({
@@ -159,10 +159,11 @@ describe('watcher start/end flow', () => {
 
       w.receive({
         id: 'm2', type: 'start_session', session_id: null, ts: '',
-        body: { ref: 'r2', agent: 'codex', name: 'demo', prompt: 'hello codex' },
+        body: { ref: 'r2', agent: 'codex', name: 'demo-api', prompt: 'hello codex' },
       } as any)
       expect(captured?.prompt).toBe('hello codex')
-      const target = join(realpath(root), 'demo')
+      expect(captured?.window).toBe('demo-api') // the validated session name names the tmux window
+      const target = join(realpath(root), 'demo-api')
       w.sessionStart({ session_id: 's1', cwd: target, keys: join(home, 'keys', '5555.sock'), agent: 'codex' })
       const pending = out(w).find((m) => m.type === 'start_session_result' && m.body.ref === 'r2')
       expect(pending?.body).toMatchObject({ ok: true, session_id: 's1' })
