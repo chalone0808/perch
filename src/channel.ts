@@ -23,7 +23,10 @@ type Git = (args: string[]) => { code: number; out: string; err: string }
 /// Switches a shallow, single-branch install to another channel branch. The install's default
 /// refspec tracks only main, so the target is fetched explicitly into its remote-tracking ref
 /// and added to the fetch refspec before a tracking checkout; git refuses to track a remote ref
-/// the refspec does not cover. Any failure after the switch restores the previous branch.
+/// the refspec does not cover. The fetch is deliberately not `--depth 1`: fetching a moved
+/// branch shallowly grafts the remote tip as another root, and the later `pull --ff-only` then
+/// fails "Not possible to fast-forward". A plain fetch connects new commits to the existing
+/// shallow boundary. Any failure after the switch restores the previous branch.
 export function switchChannelBranch(opts: { repo: string; target: 'main' | 'beta'; git?: Git }):
   { ok: boolean; previous?: string; branch?: string; error?: string } {
   const git: Git = opts.git ?? ((args) => {
@@ -50,7 +53,7 @@ export function switchChannelBranch(opts: { repo: string; target: 'main' | 'beta
   const previous = raw && raw !== 'HEAD' ? raw : undefined
   const target = opts.target
   const tracking = `refs/heads/${target}:refs/remotes/origin/${target}`
-  const fetch = git(['fetch', '--depth', '1', 'origin', tracking])
+  const fetch = git(['fetch', 'origin', tracking])
   if (fetch.code !== 0) return { ok: false, previous, error: fetch.err.trim() || 'fetch failed' }
   const refspecs = git(['config', '--get-all', 'remote.origin.fetch']).out
   if (!refspecs.split('\n').some((line) => line.includes(tracking))) {

@@ -53,6 +53,27 @@ test('a shallow single-branch install can switch to beta and back', () => {
   expect(run(clone, 'rev-parse', '--abbrev-ref', 'main@{upstream}')).toBe('origin/main')
 })
 
+test('switching back to a moved channel fast-forwards without a shallow graft', () => {
+  const { seed, clone } = shallowFixture()
+  expect(currentBranch(clone)).toBe('main')
+  const toBeta = switchChannelBranch({ repo: clone, target: 'beta' })
+  expect(toBeta.ok).toBe(true)
+  const betaTip = run(seed, 'rev-parse', 'HEAD')
+  expect(run(clone, 'rev-parse', 'HEAD')).toBe(betaTip)
+  expect(run(clone, 'rev-parse', '--abbrev-ref', 'beta@{upstream}')).toBe('origin/beta')
+  // Advance beta on origin after the local origin/beta ref exists: a depth-limited fetch now
+  // grafts the new tip instead of fast-forwarding, so the switch back and forth breaks.
+  writeFileSync(join(seed, 'c.txt'), 'beta2\n')
+  run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'beta2'); run(seed, 'push', '-q', 'origin', 'beta')
+  const newTip = run(seed, 'rev-parse', 'HEAD')
+  expect(switchChannelBranch({ repo: clone, target: 'main' }).ok).toBe(true)
+  const again = switchChannelBranch({ repo: clone, target: 'beta' })
+  expect(again.ok).toBe(true)
+  expect(run(clone, 'rev-parse', 'HEAD')).toBe(newTip)
+  expect(run(clone, 'rev-parse', '--abbrev-ref', 'beta@{upstream}')).toBe('origin/beta')
+  run(clone, 'pull', '--ff-only') // perch update must still fast-forward after a switch
+})
+
 test('a copied install never switches the enclosing repository', () => {
   // A parent clone with a beta branch on its origin: without the guard the switch would
   // succeed against the parent (checkout beta, add a fetch refspec), not fail at the fetch.
