@@ -27,7 +27,10 @@
 // its text, and a message typed behind it became /compactHi), serializes per-session input,
 // delivers each queued phone message as its own prompt, and lets the next message replace a
 // prompt Esc returned to the composer on an exact match.
-export const VERSION = '0.5.26'
+// 0.5.27 adds release channels: `perch channel` shows or switches this checkout between the
+// stable (main) and beta branches, update checks and `/version` follow the checkout's branch,
+// and the installer keeps an existing checkout on its current branch.
+export const VERSION = '0.5.27'
 // 7 added check-only update requests: `update` with `{ check: true }` looks for a newer client
 // without pulling, so the phone can offer an in-chat update card safely.
 // 8 adds remote session start/end and encrypted start-config exchange.
