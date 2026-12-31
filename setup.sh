@@ -885,13 +885,15 @@ setup_client() {
         # fast-forward.
         git -C "$PREFIX" fetch origin "$tracking" \
           || die "could not fetch $want in $PREFIX"
+        # git refuses to track a ref the single-branch fetch refspec does not cover. A legacy
+        # beta checkout can be on a branch its refspec predates, so cover the current branch on
+        # the stay path too, not only when switching.
+        spec="$(git -C "$PREFIX" config --get-all remote.origin.fetch || true)"
+        case "$spec" in
+          *"$tracking"*) ;;
+          *) git -C "$PREFIX" config --add remote.origin.fetch "+$tracking" ;;
+        esac
         if [ "$cur" != "$want" ]; then
-          # git refuses to track a ref the single-branch fetch refspec does not cover.
-          spec="$(git -C "$PREFIX" config --get-all remote.origin.fetch || true)"
-          case "$spec" in
-            *"$tracking"*) ;;
-            *) git -C "$PREFIX" config --add remote.origin.fetch "+$tracking" ;;
-          esac
           git -C "$PREFIX" checkout -q -B "$want" --track "origin/$want" \
             || die "could not switch $PREFIX to branch $want"
         else
