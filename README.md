@@ -279,7 +279,9 @@ A fresh install clones `main`. Pass `--branch beta` to `setup.sh` (or set
 `PERCH_BRANCH=beta`) to install beta directly. Rerunning the installer without
 `--branch` keeps an existing checkout on its current branch; pass `--branch`
 to move it. Agents started before a switch keep running the old code until
-restarted.
+restarted. A beta checkout made by an older installer can later fail to update
+with "Not possible to fast-forward"; re-clone it or run `git fetch --unshallow`
+there once.
 
 ## Updating
 
