@@ -47,6 +47,7 @@ import {
   type AutoApproveLevel, type ManualApprovalsMode,
 } from './auto-approve'
 import { VERSION, PROTOCOL } from './version'
+import { channelForBranch, currentBranch } from './channel'
 import { contextFromTranscript, type SessionContext } from './context-usage'
 
 export const HOME = process.env.PERCH_HOME ?? `${process.env.HOME}/.perch`
@@ -519,15 +520,40 @@ export class Watcher {
   }
   private predictionRequests = new Map<string, PredictionOp>()
   perms = new Map<string, { session: string; owner?: string; tool: string; input: unknown; resolve: (d: Decision | null) => void }>()
-  // Does origin/main contain a commit this checkout does not? Only then is an update useful:
-  // local commits on top are not a "new version", and a source install has no git to update from.
+  // The release channel this checkout follows: `stable` for main, otherwise the branch name.
+  // Cached: /version is polled often and the branch cannot change without a watcher restart.
+  // A source install has no .git of its own; git -C would otherwise find an unrelated parent
+  // repository, so the same guard the updater uses also labels a copied install `unknown`.
+  private channelCache: string | null = null
+  channel(): string {
+    if (this.channelCache === null) {
+      const branch = existsSync(`${this.updateDir}/.git`) ? currentBranch(this.updateDir) : null
+      this.channelCache = channelForBranch(branch)
+    }
+    return this.channelCache
+  }
+
+  // Does the checkout's upstream branch contain a commit this checkout does not? Only then is an
+  // update useful: local commits on top are not a "new version", and a source install has no git
+  // to update from. The branch is the channel's (main for stable, beta for beta); a detached
+  // checkout has no upstream and is never updated.
   // Returns the same snapshot it stores, or null when the checkout or the remote cannot be read.
   async checkForUpdate() {
     try {
       if (!existsSync(`${this.updateDir}/.git`)) return null
-      if ((await this.git(['fetch', '--quiet', 'origin', 'main'])).code !== 0) return null // offline: keep the last check
+      const branch = (await this.git(['rev-parse', '--abbrev-ref', 'HEAD'])).out.trim()
+      if (!branch || branch === 'HEAD') return null
+      // The install is a shallow, single-branch clone whose refspec may not cover this branch,
+      // so fetch it explicitly into its remote-tracking ref. Never `--depth 1` here: fetching a
+      // moved branch shallowly grafts the remote tip as another root, and the later
+      // `git pull --ff-only` then fails with "Not possible to fast-forward". A plain fetch
+      // connects the new commits to the old shallow boundary, keeping updates pullable.
+      const fetched = await this.git([
+        'fetch', '--quiet', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`,
+      ])
+      if (fetched.code !== 0) return null // offline: keep the last check
       const head = (await this.git(['rev-parse', 'HEAD'])).out.trim()
-      const remote = (await this.git(['rev-parse', 'origin/main'])).out.trim()
+      const remote = (await this.git(['rev-parse', `origin/${branch}`])).out.trim()
       if (!head || !remote) return null
       const available = head !== remote && (await this.git(['merge-base', '--is-ancestor', head, remote])).code === 0
       this.clientUpdate = {
@@ -4819,7 +4845,10 @@ export function serve(w: Watcher, unix = SOCK) {
     async fetch(req) {
       const path = new URL(req.url).pathname
       if (req.method === 'GET' && path === '/version')
-        return json({ name: 'perch', version: VERSION, protocol: PROTOCOL, machine: w.machine ?? hostname(), pid: process.pid })
+        return json({
+          name: 'perch', version: VERSION, protocol: PROTOCOL, channel: w.channel(),
+          machine: w.machine ?? hostname(), pid: process.pid,
+        })
       if (req.method === 'GET' && path === '/status') return json(w.status())
       if (req.method === 'GET' && path === '/direct/devices') {
         return json({

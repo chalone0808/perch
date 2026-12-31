@@ -6,6 +6,7 @@
 // perch pair <server> <code>    connect this laptop to a relay (code from the phone: Settings -> Add a Laptop)
 // perch unpair                 remove this laptop from the relay (local history stays here)
 // perch update                 git pull this client checkout, then reload the watcher
+// perch channel [stable|beta]  show this checkout's release channel, or switch and reload
 // perch restart                reload the watcher after updating perch (agents keep running)
 // perch status                 sessions, queues, presence
 // perch version                client and relay versions
@@ -23,6 +24,7 @@ import { encodeQR, renderQRTerminal } from './qr'
 import { relayFetch } from './net'
 import { acquireUpdateLock } from './update-lock'
 import { planUpdate } from './update-flow'
+import { channelForBranch, channelBranch, currentBranch, switchChannelBranch } from './channel'
 import { TerminalScreen } from './screen'
 import {
   bracketedPaste, COMPOSER_PROTOCOL, ComposerTokens, readbackMatches, validateTransferText,
@@ -143,6 +145,52 @@ switch (cmd) {
     }
     break
   }
+  case 'channel': {
+    // Print the release channel this checkout follows, or switch branches and reload the watcher
+    // into the new checkout. The update lock keeps a concurrent `perch update` from racing the
+    // checkout; the lock is released before exiting so a failed switch does not wedge updates.
+    const [arg] = args
+    const repo = REPO_ROOT
+    if (!arg) {
+      // A copied source install has no .git of its own; git -C would otherwise find an
+      // unrelated parent repository. Matches the watcher's guard for the same field.
+      const branch = existsSync(`${repo}/.git`) ? currentBranch(repo) : null
+      const p = Bun.spawnSync(['git', '-C', repo, 'rev-parse', '--short', 'HEAD'], { stdout: 'pipe' })
+      console.log(JSON.stringify({
+        channel: channelForBranch(branch), branch, commit: p.stdout.toString().trim() || null,
+      }, null, 2))
+      break
+    }
+    const target = channelBranch(arg)
+    if (!target) {
+      console.error('usage: perch channel [stable|beta]')
+      process.exit(1)
+    }
+    const lock = acquireUpdateLock(HOME)
+    if (!lock) {
+      console.error('an update is already running')
+      process.exit(1)
+    }
+    let failed = false
+    try {
+      const res = switchChannelBranch({ repo, target })
+      if (!res.ok) {
+        console.error(`channel switch failed: ${res.error}`)
+        failed = true
+      } else {
+        const up = await restartWatcher()
+        const branch = currentBranch(repo)
+        const p = Bun.spawnSync(['git', '-C', repo, 'rev-parse', '--short', 'HEAD'], { stdout: 'pipe' })
+        console.log(`channel ${channelForBranch(branch)} (${branch}) at ${p.stdout.toString().trim()}`)
+        if (res.previous && res.previous !== target) {
+          console.log('agents started before the switch keep their old code; restart them to pick up this checkout')
+        }
+        if (!up) failed = true
+      }
+    } finally { lock.release() }
+    if (failed) process.exit(1)
+    break
+  }
   case 'status':
     console.log(JSON.stringify(await call('/status'), null, 2))
     break
@@ -154,6 +202,7 @@ switch (cmd) {
         name: 'perch',
         version: VERSION,
         protocol: PROTOCOL,
+        channel: channelForBranch(existsSync(`${REPO_ROOT}/.git`) ? currentBranch(REPO_ROOT) : null),
         running,
         note: running
           ? 'the running watcher is older and does not report a version; restart it'
@@ -307,7 +356,7 @@ switch (cmd) {
     process.exit(1)
   }
   default:
-    console.error('usage: perch claude|codex|agy [args] | antigravity [install|uninstall] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | restart | status | version | away | home | send <session> <text>')
+    console.error('usage: perch claude|codex|agy [args] | antigravity [install|uninstall] | pair <server> <code> | unpair | direct pair|devices|revoke|on|off|status | update | channel [stable|beta] | restart | status | version | away | home | send <session> <text>')
     process.exit(1)
 }
 
