@@ -408,6 +408,21 @@ test('perch service install re-checks the service before skipping the handover r
     '',
   ].join('\n'))
   chmodSync(join(bin, 'launchctl'), 0o755)
+  // The same state machine for the systemd branch CI runs: the pre-install check sees a live
+  // service; once the unit file exists the content-changed install has bounced it and is-active
+  // reports inactive until the restart.
+  const unit = userUnitPath(h)
+  writeFileSync(join(bin, 'systemctl'), [
+    '#!/bin/sh',
+    `echo "$*" >> "${calls}"`,
+    'if [ "$2" = "is-active" ]; then',
+    `  if [ -f "${unit}" ]; then echo inactive; exit 3; fi`,
+    '  echo active',
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n'))
+  chmodSync(join(bin, 'systemctl'), 0o755)
   // A watcher is already serving on the socket.
   const server = Bun.serve({ unix: sock, fetch: () => Response.json({ ok: true }) })
   try {
@@ -424,7 +439,8 @@ test('perch service install re-checks the service before skipping the handover r
     expect(text).toContain('login service: installed')
     // The pre-install state said "managed"; the install replaced the job, so the post-install
     // check must hand the running watcher over instead of skipping the restart.
-    expect(readFileSync(calls, 'utf8')).toContain('kickstart')
+    // launchd hands over with `kickstart`; systemd with `restart`.
+    expect(readFileSync(calls, 'utf8')).toContain(process.platform === 'darwin' ? 'kickstart' : 'restart')
     expect(text).toContain('watcher restarted')
   } finally {
     server.stop(true)
