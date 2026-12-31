@@ -205,6 +205,7 @@ perch config start on|off            # allow or block starts from the phone
 perch config root [--agent <a>] <dir> # default or per-agent session folder
 perch restart                        # reload the watcher
 perch update                         # git pull this client checkout and reload
+perch channel [stable|beta]          # show or switch this checkout's release channel
 perch send <session> <text>          # inject a phone message locally
 ```
 
@@ -262,6 +263,23 @@ from `upload_gzip_v1` in a signed identity response and then sends gzip to
 `POST /v1/direct/sync/gzip`; the original route stays identity-only, so an older watcher's 404
 falls back safely. Relay support is learned from `X-Perch-Sync-Upload: gzip-v1`. Details:
 `docs/sync-compression.md` in the parent repository.
+
+## Channels
+
+`main` is the stable channel; `beta` carries preview changes. Each computer
+follows the branch of its own checkout, and its update check uses that branch.
+
+```sh
+perch channel                 # print this checkout's channel, branch, and commit
+perch channel beta            # switch to beta and reload the watcher
+perch channel stable          # switch back to main
+```
+
+A fresh install clones `main`. Pass `--branch beta` to `setup.sh` (or set
+`PERCH_BRANCH=beta`) to install beta directly. Rerunning the installer without
+`--branch` keeps an existing checkout on its current branch; pass `--branch`
+to move it. Agents started before a switch keep running the old code until
+restarted.
 
 ## Updating
 

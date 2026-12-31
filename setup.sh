@@ -12,7 +12,8 @@ set -euo pipefail
 
 REPO_URL_DEFAULT="https://github.com/chalone0808/perch.git"
 REPO_URL="${PERCH_REPO_URL:-$REPO_URL_DEFAULT}"
-BRANCH="${PERCH_BRANCH:-main}"
+# Empty means "keep the branch an existing checkout is on"; a fresh clone uses main.
+BRANCH="${PERCH_BRANCH:-}"
 MODE=""
 SOURCE=""
 RELEASE="$(date +%Y%m%d%H%M%S)"
@@ -218,6 +219,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# A fresh clone needs a concrete branch. An existing checkout keeps its own
+# branch unless --branch (or PERCH_BRANCH) asks for another.
+CLONE_BRANCH="${BRANCH:-main}"
+
 if [ -z "$MODE" ]; then
   case "${REPO_URL_DEFAULT:-}" in
     *perch-relay*) MODE=server ;;
@@ -249,7 +254,7 @@ fetch_code() { # fetch_code DEST
     return
   fi
   command -v git >/dev/null 2>&1 || die "git is required to fetch the code"
-  git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$dest"
+  git clone --depth 1 --branch "$CLONE_BRANCH" "$REPO_URL" "$dest"
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -868,13 +873,29 @@ setup_client() {
     mkdir -p "$(dirname "$PREFIX")"
     if command -v git >/dev/null 2>&1; then
       if [ -d "$PREFIX/.git" ]; then
-        local cur
+        local cur want tracking spec
         cur="$(git -C "$PREFIX" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-        if [ "$cur" != "$BRANCH" ]; then
-          git -C "$PREFIX" fetch --depth 1 origin "$BRANCH" \
-            && git -C "$PREFIX" checkout -q -B "$BRANCH" FETCH_HEAD \
-            || die "could not switch $PREFIX to branch $BRANCH"
+        if [ -z "$BRANCH" ] && { [ -z "$cur" ] || [ "$cur" = HEAD ]; }; then
+          die "cannot tell which branch $PREFIX is on (detached HEAD); pass --branch"
+        fi
+        want="${BRANCH:-$cur}"
+        tracking="refs/heads/$want:refs/remotes/origin/$want"
+        # The install is shallow and single-branch; fetch the target explicitly and without
+        # --depth so a moved branch connects to the shallow boundary and the pull below can
+        # fast-forward.
+        git -C "$PREFIX" fetch origin "$tracking" \
+          || die "could not fetch $want in $PREFIX"
+        if [ "$cur" != "$want" ]; then
+          # git refuses to track a ref the single-branch fetch refspec does not cover.
+          spec="$(git -C "$PREFIX" config --get-all remote.origin.fetch || true)"
+          case "$spec" in
+            *"$tracking"*) ;;
+            *) git -C "$PREFIX" config --add remote.origin.fetch "+$tracking" ;;
+          esac
+          git -C "$PREFIX" checkout -q -B "$want" --track "origin/$want" \
+            || die "could not switch $PREFIX to branch $want"
         else
+          git -C "$PREFIX" branch --set-upstream-to="origin/$want" "$want" >/dev/null 2>&1 || true
           git -C "$PREFIX" pull --ff-only
         fi
       elif [ -f "$PREFIX/perch.ts" ] && [ "$(cd "$PREFIX" && pwd)" = "$SELF_DIR" ]; then
@@ -882,7 +903,7 @@ setup_client() {
       elif [ -e "$PREFIX" ] && [ -n "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
         die "$PREFIX exists and is not a git checkout"
       else
-        git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$PREFIX"
+        git clone --depth 1 --branch "$CLONE_BRANCH" "$REPO_URL" "$PREFIX"
       fi
     elif [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/perch.ts" ]; then
       mkdir -p "$PREFIX"
