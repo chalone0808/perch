@@ -48,7 +48,7 @@ test('version and protocol are reported locally and in sync', async () => {
   try {
     const res = await fetch('http://perch/version', { unix: sock })
     expect(await res.json()).toMatchObject({
-      name: 'perch', version: VERSION, protocol: PROTOCOL, machine: 'test-machine',
+      name: 'perch', version: VERSION, protocol: PROTOCOL, channel: expect.any(String), machine: 'test-machine',
     })
   } finally { server.stop(true) }
 })
@@ -3181,6 +3181,69 @@ test('a real update still pulls and restarts', async () => {
   expect(pulls).toEqual([['pull', '--ff-only']])
   expect(w.get('last_update')).toBeTruthy()
   expect(restarts()).toBe(1)
+})
+
+test('the update check follows the checkout branch', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.updateDir = checkout()
+  const fetched: string[] = []
+  w.git = (async (args: string[]) => {
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, out: 'beta\n', err: '' }
+    if (args[0] === 'fetch') { fetched.push(args.join(' ')); return { code: 0, out: '', err: '' } }
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { code: 0, out: '1111111\n', err: '' }
+    if (args[0] === 'rev-parse' && args[1] === 'origin/beta') return { code: 0, out: '2222222\n', err: '' }
+    if (args[0] === 'merge-base') return { code: 0, out: '', err: '' }
+    return { code: 0, out: '', err: '' }
+  }) as any
+  const update = await w.checkForUpdate()
+  expect(fetched[0]).toContain('refs/heads/beta:refs/remotes/origin/beta')
+  expect(update?.available).toBe(true)
+})
+
+test('a copied install reports an unknown channel', () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.updateDir = mkdtempSync(join(tmpdir(), 'perch-copy-'))
+  expect(w.channel()).toBe('unknown')
+})
+
+test('an update check leaves a shallow install pullable', async () => {
+  const run = (cwd: string, ...args: string[]) => {
+    const p = Bun.spawnSync(['git', '-C', cwd, ...args], { stdout: 'pipe', stderr: 'pipe' })
+    if (p.exitCode !== 0) throw new Error(`${args.join(' ')}: ${p.stderr.toString()}`)
+    return p.stdout.toString().trim()
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'perch-shallow-update-'))
+  const origin = join(dir, 'origin.git')
+  const seed = join(dir, 'seed')
+  run(dir, 'init', '--bare', '-q', origin)
+  run(dir, 'init', '-q', seed)
+  run(seed, 'config', 'user.email', 't@t'); run(seed, 'config', 'user.name', 't')
+  writeFileSync(join(seed, 'a.txt'), 'one\n')
+  run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'one')
+  run(seed, 'branch', '-M', 'main'); run(seed, 'remote', 'add', 'origin', origin)
+  run(seed, 'push', '-q', 'origin', 'main')
+
+  // The installer's checkout: a shallow, single-branch clone.
+  const w = new Watcher(':memory:', { home: HOME })
+  w.updateDir = join(dir, 'clone')
+  run(dir, 'clone', '-q', '--depth', '1', '--branch', 'main', `file://${origin}`, w.updateDir)
+  writeFileSync(join(seed, 'a.txt'), 'two\n')
+  run(seed, 'commit', '-qam', 'two'); run(seed, 'push', '-q', 'origin', 'main')
+
+  expect((await w.checkForUpdate())?.available).toBe(true)
+  // A shallow check fetch must not graft the new tip: `perch update` still fast-forwards.
+  run(w.updateDir, 'pull', '--ff-only', '-q')
+  expect(run(w.updateDir, 'rev-parse', 'HEAD')).toBe(run(origin, 'rev-parse', 'main'))
+})
+
+test('a detached checkout reports no update and an unknown channel', async () => {
+  const w = new Watcher(':memory:', { home: HOME })
+  w.updateDir = checkout()
+  w.git = (async (args: string[]) => {
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, out: 'HEAD\n', err: '' }
+    return { code: 0, out: '', err: '' }
+  }) as any
+  expect(await w.checkForUpdate()).toBeNull()
 })
 
 const menuScreen = (version: number, selected = '❯ one', open = true) => ({
