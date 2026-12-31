@@ -153,17 +153,23 @@ switch (cmd) {
     const repo = REPO_ROOT
     if (!arg) {
       // A copied source install has no .git of its own; git -C would otherwise find an
-      // unrelated parent repository. Matches the watcher's guard for the same field.
-      const branch = existsSync(`${repo}/.git`) ? currentBranch(repo) : null
-      const p = Bun.spawnSync(['git', '-C', repo, 'rev-parse', '--short', 'HEAD'], { stdout: 'pipe' })
+      // unrelated parent repository. Matches the watcher's guard for the same fields.
+      const own = existsSync(`${repo}/.git`)
+      const branch = own ? currentBranch(repo) : null
+      const p = own ? Bun.spawnSync(['git', '-C', repo, 'rev-parse', '--short', 'HEAD'], { stdout: 'pipe' }) : null
       console.log(JSON.stringify({
-        channel: channelForBranch(branch), branch, commit: p.stdout.toString().trim() || null,
+        channel: channelForBranch(branch), branch, commit: p ? p.stdout.toString().trim() || null : null,
       }, null, 2))
       break
     }
     const target = channelBranch(arg)
     if (!target) {
       console.error('usage: perch channel [stable|beta]')
+      process.exit(1)
+    }
+    // A copied --source install has no .git; git would walk up and switch the parent repo.
+    if (!existsSync(`${repo}/.git`)) {
+      console.error(`${repo} is not a git checkout; rerun the installer to switch channels`)
       process.exit(1)
     }
     const lock = acquireUpdateLock(HOME)

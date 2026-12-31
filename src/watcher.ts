@@ -2940,8 +2940,9 @@ export class Watcher {
       case 'update': {
         const reply = (ok: boolean, extra: Record<string, unknown> = {}) =>
           this.emit('update_result', s, { ref: m.id, ok, ...extra })
-        // Check-only (client protocol 7): report what origin/main has without pulling. Entering
-        // several chats queues several checks, so a second one inside five seconds is ignored.
+        // Check-only (client protocol 7): report what the checkout's branch has upstream without
+        // pulling. Entering several chats queues several checks, so a second one inside five
+        // seconds is ignored.
         if (m.body?.check === true) {
           const now = Date.now()
           if (now - this.lastUpdateCheck < 5_000) return

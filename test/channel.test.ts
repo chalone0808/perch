@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { channelForBranch, channelBranch, currentBranch, switchChannelBranch } from '../src/channel'
@@ -53,6 +53,34 @@ test('a shallow single-branch install can switch to beta and back', () => {
   expect(run(clone, 'rev-parse', '--abbrev-ref', 'main@{upstream}')).toBe('origin/main')
 })
 
+test('a copied install never switches the enclosing repository', () => {
+  // A parent clone with a beta branch on its origin: without the guard the switch would
+  // succeed against the parent (checkout beta, add a fetch refspec), not fail at the fetch.
+  const dir = mkdtempSync(join(tmpdir(), 'perch-copy-parent-'))
+  const origin = join(dir, 'origin.git')
+  const seed = join(dir, 'seed')
+  run(dir, 'init', '--bare', '-q', origin)
+  run(dir, 'init', '-q', seed)
+  run(seed, 'config', 'user.email', 't@t'); run(seed, 'config', 'user.name', 't')
+  writeFileSync(join(seed, 'x.txt'), 'x\n')
+  run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'stay')
+  run(seed, 'branch', '-M', 'stay'); run(seed, 'remote', 'add', 'origin', origin)
+  run(seed, 'push', '-q', 'origin', 'stay')
+  run(seed, 'checkout', '-qb', 'beta'); writeFileSync(join(seed, 'b.txt'), 'beta\n')
+  run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'beta'); run(seed, 'push', '-q', 'origin', 'beta')
+  const parent = join(dir, 'parent')
+  run(dir, 'clone', '-q', '--branch', 'stay', `file://${origin}`, parent)
+  // A --source install is a copied tree with no .git; git -C discovers the parent instead.
+  const install = join(parent, 'perch')
+  mkdirSync(install)
+  const configBefore = run(parent, 'config', '--local', '--list')
+  const res = switchChannelBranch({ repo: install, target: 'beta' })
+  expect(res.ok).toBe(false)
+  expect(res.error).toContain('not its own git checkout')
+  expect(currentBranch(parent)).toBe('stay')
+  expect(run(parent, 'config', '--local', '--list')).toBe(configBefore)
+})
+
 test('a dirty tracked tree is refused and the branch is unchanged', () => {
   const { clone } = shallowFixture()
   writeFileSync(join(clone, 'a.txt'), 'dirty\n')
@@ -68,6 +96,7 @@ test('a pull failure restores the previous branch', () => {
   const fake = (args: string[]) => {
     calls.push(args)
     if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, out: 'true\n', err: '' }
+    if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return { code: 0, out: `${clone}\n`, err: '' }
     if (args[0] === 'status') return { code: 0, out: '', err: '' }
     if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, out: 'main\n', err: '' }
     if (args[0] === 'fetch') return { code: 0, out: '', err: '' }

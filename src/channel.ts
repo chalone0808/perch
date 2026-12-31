@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 
 export function channelForBranch(branch: string | null): string {
   if (!branch) return 'unknown'
@@ -32,6 +33,16 @@ export function switchChannelBranch(opts: { repo: string; target: 'main' | 'beta
   const inside = git(['rev-parse', '--is-inside-work-tree'])
   if (inside.code !== 0 || inside.out.trim() !== 'true') {
     return { ok: false, error: 'This Perch install is not a git checkout.' }
+  }
+  // A `--source` install is a copied tree with no .git. `git -C` walks up to an enclosing
+  // repository, so a channel switch there would check out and reconfigure the PARENT repo.
+  // Require the work tree's root to be this install's own directory.
+  let top = ''
+  let repo = ''
+  try { top = realpathSync(git(['rev-parse', '--show-toplevel']).out.trim()) } catch {}
+  try { repo = realpathSync(opts.repo) } catch {}
+  if (!top || !repo || top !== repo) {
+    return { ok: false, error: 'This Perch install is not its own git checkout.' }
   }
   const dirty = git(['status', '--porcelain', '--untracked-files=no'])
   if (dirty.out.trim()) return { ok: false, error: `The checkout has modified files:\n${dirty.out.trim()}` }
